@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1]
+
+### Fixed
+
+- **`bulk_create/3` with `return_records?: true` failed inside Ash**: returned
+  records carried no `bulk_create_index` / `bulk_action_ref` metadata, so Ash's
+  `Ash.Actions.Helpers.Bulk.lookup_changeset` could not match them back to
+  their changesets and the operation failed with `BadMapError` ("expected a
+  map, got: nil"). Since Ash (>= 3.32) forces record return for `notify?: true`
+  bulk creates (notifiers read the record), **any bulk create of a resource
+  with an action notifier crashed and aborted the insert**. Returned records
+  are now tagged with the bulk-operation metadata, mirroring
+  `Ash.DataLayer.Ets.bulk_create/3`.
+
 ## [1.10.0]
 Update Xandra to 1.10.0, Ash to 3.32.0
 

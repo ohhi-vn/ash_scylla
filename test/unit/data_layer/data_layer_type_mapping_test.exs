@@ -124,7 +124,7 @@ defmodule AshScylla.DataLayerTypeMappingTest do
       repo(AshScylla.TestRepo)
       table("dl_base_filtered")
       keyspace("type_mapping_ks")
-      base_filter([deleted: false])
+      base_filter(deleted: false)
       default_context(%{tenant: "acme"})
       lwt(true)
     end
@@ -244,8 +244,11 @@ defmodule AshScylla.DataLayerTypeMappingTest do
     end
 
     test "maps use declared map type or default map<text, text>" do
-      assert DataLayer.wrap_typed(%{a: 1}, :m, %{m: "map<text,int>"}) == {"map<text,int>", %{a: 1}}
+      assert DataLayer.wrap_typed(%{a: 1}, :m, %{m: "map<text,int>"}) ==
+               {"map<text,int>", %{a: 1}}
+
       assert DataLayer.wrap_typed(%{a: 1}, :m, %{}) == {"map<text, text>", %{a: 1}}
+
       assert DataLayer.wrap_typed(%{a: 1}, :m, %{m: "list<int>"}) ==
                {"map<text, text>", %{a: 1}}
     end
@@ -391,8 +394,15 @@ defmodule AshScylla.DataLayerTypeMappingTest do
       q = %AshScylla.Query{repo: FakeRepoShim, table: "t"}
 
       {:ok, %{filters: [rewritten]}} =
-        DataLayer.filter(q, %{op: :or, left: %{name: :a, op: :eq, right: %{value: 1}},
-        right: %{name: :a, op: :eq, right: %{value: 2}}}, TestResource)
+        DataLayer.filter(
+          q,
+          %{
+            op: :or,
+            left: %{name: :a, op: :eq, right: %{value: 1}},
+            right: %{name: :a, op: :eq, right: %{value: 2}}
+          },
+          TestResource
+        )
 
       assert rewritten.operator == :in
       assert rewritten.right.value == [1, 2]

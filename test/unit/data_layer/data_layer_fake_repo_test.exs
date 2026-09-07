@@ -145,7 +145,6 @@ defmodule AshScylla.DataLayerFakeRepoTest do
     end
   end
 
-
   defmodule CoverageCompositeAsParentResource do
     @moduledoc false
 
@@ -210,7 +209,9 @@ defmodule AshScylla.DataLayerFakeRepoTest do
     FakeCoverageRepo.reset()
     on_exit(fn -> FakeCoverageRepo.stop() end)
 
-    %{changeset: %Ash.Changeset{attributes: %{}, filter: nil, atomics: [], casted_attributes: %{}}}
+    %{
+      changeset: %Ash.Changeset{attributes: %{}, filter: nil, atomics: [], casted_attributes: %{}}
+    }
   end
 
   defp page(rows, columns \\ nil), do: {:ok, %Xandra.Page{content: rows, columns: columns}}
@@ -221,7 +222,10 @@ defmodule AshScylla.DataLayerFakeRepoTest do
 
   describe "create/2" do
     test "returns the fetched record when the row comes back with typed columns" do
-      cols = [{"coverage_ks", "coverage_crud", "id", :uuid}, {"coverage_ks", "coverage_crud", "name", :text}]
+      cols = [
+        {"coverage_ks", "coverage_crud", "id", :uuid},
+        {"coverage_ks", "coverage_crud", "name", :text}
+      ]
 
       FakeCoverageRepo.enqueue([
         page([]),
@@ -266,11 +270,14 @@ defmodule AshScylla.DataLayerFakeRepoTest do
     end
 
     test "wraps query failures into AshScylla errors" do
-      FakeCoverageRepo.enqueue([{:error, %Xandra.ConnectionError{action: "insert", reason: :closed}}])
+      FakeCoverageRepo.enqueue([
+        {:error, %Xandra.ConnectionError{action: "insert", reason: :closed}}
+      ])
 
       changeset = %Ash.Changeset{attributes: %{id: @uuid}, filter: nil}
 
-      assert {:error, %AshScylla.Error.ScyllaError{}} = DataLayer.create(CoverageCrudResource, changeset)
+      assert {:error, %AshScylla.Error.ScyllaError{}} =
+               DataLayer.create(CoverageCrudResource, changeset)
     end
 
     test "tags invalid uuid strings as uuid params instead of crashing" do
@@ -333,7 +340,8 @@ defmodule AshScylla.DataLayerFakeRepoTest do
         data: %CoverageCrudResource{id: @uuid}
       }
 
-      assert {:error, %AshScylla.Error.ScyllaError{}} = DataLayer.update(CoverageCrudResource, changeset)
+      assert {:error, %AshScylla.Error.ScyllaError{}} =
+               DataLayer.update(CoverageCrudResource, changeset)
     end
 
     test "skips the UPDATE entirely when nothing changed and fetches instead" do
@@ -426,7 +434,8 @@ defmodule AshScylla.DataLayerFakeRepoTest do
         casted_attributes: %{}
       }
 
-      assert {:error, %AshScylla.Error.ScyllaError{}} = DataLayer.destroy(CoverageCrudResource, changeset)
+      assert {:error, %AshScylla.Error.ScyllaError{}} =
+               DataLayer.destroy(CoverageCrudResource, changeset)
     end
 
     test "composite primary keys produce multi-clause where clauses" do
@@ -547,6 +556,43 @@ defmodule AshScylla.DataLayerFakeRepoTest do
                )
     end
 
+    test "tags returned records with bulk create index and ref metadata" do
+      FakeCoverageRepo.enqueue([{:ok, []}])
+
+      ref = make_ref()
+
+      changeset = %Ash.Changeset{
+        attributes: %{id: @uuid},
+        filter: nil,
+        context: %{bulk_create: %{index: 3, ref: ref}}
+      }
+
+      assert {:ok, stream} =
+               DataLayer.bulk_create(CoverageCrudResource, [changeset], %{batch_size: :infinity})
+
+      assert [%record{} = returned] = Enum.to_list(stream)
+
+      assert returned.__metadata__.bulk_create_index == 3
+      assert returned.__metadata__.bulk_action_ref == ref
+      assert record == CoverageCrudResource
+    end
+
+    test "returns untagged records when the changeset has no bulk create context" do
+      FakeCoverageRepo.enqueue([{:ok, []}])
+
+      assert {:ok, stream} =
+               DataLayer.bulk_create(
+                 CoverageCrudResource,
+                 [%Ash.Changeset{attributes: %{id: @uuid}, filter: nil}],
+                 %{batch_size: :infinity}
+               )
+
+      assert [%CoverageCrudResource{} = returned] = Enum.to_list(stream)
+
+      assert Map.get(returned.__metadata__, :bulk_create_index) == nil
+      assert Map.get(returned.__metadata__, :bulk_action_ref) == nil
+    end
+
     test "caps batch size and wraps batch failures" do
       FakeCoverageRepo.enqueue([{:error, :batch_failed}])
 
@@ -578,18 +624,34 @@ defmodule AshScylla.DataLayerFakeRepoTest do
         default_value: 0
       }
 
-      assert {:ok, %{total: 7}} = DataLayer.run_aggregate_query(query, [aggregate], CoverageCrudResource)
+      assert {:ok, %{total: 7}} =
+               DataLayer.run_aggregate_query(query, [aggregate], CoverageCrudResource)
     end
 
     test "attach_aggregates ignores empty aggregate lists" do
       records = [%{id: @uuid, aggregates: %{}}]
-      assert ^records = DataLayer.attach_aggregates(records, [], CoverageCrudResource, FakeCoverageRepo, [])
+
+      assert ^records =
+               DataLayer.attach_aggregates(
+                 records,
+                 [],
+                 CoverageCrudResource,
+                 FakeCoverageRepo,
+                 []
+               )
     end
 
     test "attach_aggregates skips computation without a repo" do
       records = [%{id: @uuid, aggregates: %{}}]
 
-      aggregate = %{name: :c, kind: :count, field: nil, relationship_path: [], query: nil, default_value: 0}
+      aggregate = %{
+        name: :c,
+        kind: :count,
+        field: nil,
+        relationship_path: [],
+        query: nil,
+        default_value: 0
+      }
 
       assert ^records =
                DataLayer.attach_aggregates(records, [aggregate], CoverageCrudResource, nil, [])
@@ -611,11 +673,25 @@ defmodule AshScylla.DataLayerFakeRepoTest do
         end
       ])
 
-      aggregate = %{name: :c, kind: :count, field: nil, relationship_path: [], query: nil, default_value: 0}
+      aggregate = %{
+        name: :c,
+        kind: :count,
+        field: nil,
+        relationship_path: [],
+        query: nil,
+        default_value: 0
+      }
+
       records = [%{id: @uuid, aggregates: %{}}, %{id: second_uuid, aggregates: %{}}]
 
       [first, second] =
-        DataLayer.attach_aggregates(records, [aggregate], CoverageCrudResource, FakeCoverageRepo, [])
+        DataLayer.attach_aggregates(
+          records,
+          [aggregate],
+          CoverageCrudResource,
+          FakeCoverageRepo,
+          []
+        )
 
       assert first.aggregates.c == 3
       assert second.aggregates.c == 0
@@ -625,11 +701,25 @@ defmodule AshScylla.DataLayerFakeRepoTest do
       parent_id = Ash.UUID.generate()
       FakeCoverageRepo.enqueue([page([[9]])])
 
-      aggregate = %{name: :parent_score, kind: :max, field: :score, relationship_path: [:parent], query: nil, default_value: 0}
+      aggregate = %{
+        name: :parent_score,
+        kind: :max,
+        field: :score,
+        relationship_path: [:parent],
+        query: nil,
+        default_value: 0
+      }
+
       records = [%{id: @uuid, parent_id: parent_id, aggregates: %{}}]
 
       [record] =
-        DataLayer.attach_aggregates(records, [aggregate], CoverageChildResource, FakeCoverageRepo, [])
+        DataLayer.attach_aggregates(
+          records,
+          [aggregate],
+          CoverageChildResource,
+          FakeCoverageRepo,
+          []
+        )
 
       assert record.aggregates.parent_score == 9
     end
@@ -637,17 +727,39 @@ defmodule AshScylla.DataLayerFakeRepoTest do
     test "nil aggregate values fall back to the default" do
       FakeCoverageRepo.enqueue([page([[nil]])])
 
-      aggregate = %{name: :parent_score, kind: :sum, field: :score, relationship_path: [:parent], query: nil, default_value: 0}
+      aggregate = %{
+        name: :parent_score,
+        kind: :sum,
+        field: :score,
+        relationship_path: [:parent],
+        query: nil,
+        default_value: 0
+      }
+
       records = [%{id: @uuid, parent_id: Ash.UUID.generate(), aggregates: %{}}]
 
       [record] =
-        DataLayer.attach_aggregates(records, [aggregate], CoverageChildResource, FakeCoverageRepo, [])
+        DataLayer.attach_aggregates(
+          records,
+          [aggregate],
+          CoverageChildResource,
+          FakeCoverageRepo,
+          []
+        )
 
       assert record.aggregates.parent_score == 0
     end
 
     test "composite destination keys are unsupported and yield defaults" do
-      aggregate = %{name: :cnt, kind: :count, field: nil, relationship_path: [:parent], query: nil, default_value: -1}
+      aggregate = %{
+        name: :cnt,
+        kind: :count,
+        field: nil,
+        relationship_path: [:parent],
+        query: nil,
+        default_value: -1
+      }
+
       records = [%{id: @uuid, id2: "x", aggregates: %{}}]
 
       [record] =
@@ -663,11 +775,25 @@ defmodule AshScylla.DataLayerFakeRepoTest do
     end
 
     test "has-many relationship aggregates are not yet supported and yield defaults" do
-      aggregate = %{name: :kids, kind: :count, field: nil, relationship_path: [:children], query: nil, default_value: 0}
+      aggregate = %{
+        name: :kids,
+        kind: :count,
+        field: nil,
+        relationship_path: [:children],
+        query: nil,
+        default_value: 0
+      }
+
       records = [%{id: @uuid, parent_id: Ash.UUID.generate(), aggregates: %{}}]
 
       [record] =
-        DataLayer.attach_aggregates(records, [aggregate], CoverageChildResource, FakeCoverageRepo, [])
+        DataLayer.attach_aggregates(
+          records,
+          [aggregate],
+          CoverageChildResource,
+          FakeCoverageRepo,
+          []
+        )
 
       assert record.aggregates.kids == 0
     end
@@ -682,11 +808,25 @@ defmodule AshScylla.DataLayerFakeRepoTest do
         end
       ])
 
-      aggregate = %{name: :c, kind: :count, field: nil, relationship_path: [], query: nil, default_value: 0}
+      aggregate = %{
+        name: :c,
+        kind: :count,
+        field: nil,
+        relationship_path: [],
+        query: nil,
+        default_value: 0
+      }
+
       records = [%{id: @uuid, aggregates: %{}}]
 
       [record] =
-        DataLayer.attach_aggregates(records, [aggregate], CoverageCrudResource, FakeCoverageRepo, [])
+        DataLayer.attach_aggregates(
+          records,
+          [aggregate],
+          CoverageCrudResource,
+          FakeCoverageRepo,
+          []
+        )
 
       assert record.aggregates.c == 4
 

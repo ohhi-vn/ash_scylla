@@ -1469,6 +1469,13 @@ defmodule AshScylla.DataLayer do
       changeset
       |> changeset_to_insert_attrs(resource)
       |> to_ash_record(resource)
+      # Ash matches bulk-created records back to their changesets through
+      # `bulk_create_index` / `bulk_action_ref` metadata. Without it,
+      # `Ash.Actions.Helpers.Bulk.lookup_changeset` cannot find the changeset
+      # and the create fails with BadMapError whenever records are requested
+      # (`return_records?: true`, or `notify?: true` — notifiers read the
+      # record). Mirrors `Ash.DataLayer.Ets.bulk_create/3`.
+      |> Ash.Actions.Helpers.Bulk.put_metadata(changeset)
     end)
   end
 

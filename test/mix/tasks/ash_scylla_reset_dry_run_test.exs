@@ -20,7 +20,12 @@ defmodule Mix.Tasks.AshScylla.ResetDryRunTest do
     test "prints the plan for an explicitly validated repo" do
       output =
         capture_io(fn ->
-          assert :ok = Mix.Tasks.AshScylla.Reset.run(["--repo", "Mix.Tasks.AshScylla.ResetDryRunTest.ResetDryRunRepo", "--dry-run"])
+          assert :ok =
+                   Mix.Tasks.AshScylla.Reset.run([
+                     "--repo",
+                     "Mix.Tasks.AshScylla.ResetDryRunTest.ResetDryRunRepo",
+                     "--dry-run"
+                   ])
         end)
 
       assert output =~ "=== DRY RUN ==="

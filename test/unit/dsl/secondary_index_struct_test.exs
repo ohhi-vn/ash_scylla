@@ -57,7 +57,11 @@ defmodule AshScylla.SecondaryIndexStructTest do
     end
 
     test "tuple form captures custom names and raw options" do
-      assert %SecondaryIndex{columns: [:status], name: "idx_status", options: [name: "idx_status"]} =
+      assert %SecondaryIndex{
+               columns: [:status],
+               name: "idx_status",
+               options: [name: "idx_status"]
+             } =
                SecondaryIndex.parse({:status, name: "idx_status"})
     end
 
