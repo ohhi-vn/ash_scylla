@@ -5,6 +5,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0]
+
+### Added
+
+- **Search schema managed via `mix ash.codegen` + `mix ash.migrate`**: new repo
+  config key `search_enabled: true` (default `false`). When enabled, the
+  migration generator emits a dedicated search-tables migration (once, deduped
+  by a `search.json` snapshot marker) with idempotent
+  `CREATE TABLE IF NOT EXISTS` DDL for `search_post_terms`,
+  `search_post_fields`, and the new `search_doc_stats` table. Migration files
+  use unqualified table names, so the same file works for any environment
+  keyspace; `--dry-run` reporting includes it. `AshScylla.Search.create_tables/2`
+  remains available for manual bootstrap and both paths coexist safely.
+- **`AshScylla.Search.DocStats`** — index-time document statistics maintained in
+  `search_doc_stats` alongside postings: a `total_docs` counter, per-term
+  document frequencies, and per-document lengths. All statistics writes are
+  applied in one `UNLOGGED BATCH` (counter mutations only), and index/update/
+  delete paths keep them consistent (`df` +1/-1 on term appearance/disappearance,
+  length deltas on updates, decrements on delete).
+- **Prepared-statement posting fetches**: posting-list lookups prepare once per
+  `(repo, keyspace, shard config)` via `AshScylla.PreparedStatementCache` and
+  follow every result page with the same prepared statement, skipping
+  server-side CQL parsing on every fetch and continuation page. Repos without
+  `prepare/2` fall back to the unprepared `query_all/3` path.
+- **`fetch_strategy` search option**: `AshScylla.Search.search/4` accepts
+  `fetch_strategy: :multi_partition` (default; one `shard IN (...)` query per
+  term) or `:fan_out` (one single-partition point query per shard, pages
+  draining concurrently — better latency for hot terms). Both strategies return
+  identical results; an invalid strategy fails with
+  `{:error, :invalid_fetch_strategy}`.
+- **Rarest-first candidate intersection**: multi-term AND groups order positive
+  terms by stored document frequency, fetch the rarest term's full posting list
+  first, then fetch remaining terms restricted to the surviving candidate IDs
+  (`AND post_id IN (candidates)`), so data fetched is proportional to the rarest
+  posting list rather than the sum of all of them. Missing/stale statistics fall
+  back to unrestricted fetching with unchanged results.
+- **Stored corpus statistics feed ranking**: TF-IDF/BM25 scoring now defaults to
+  statistics maintained in `search_doc_stats` (full-corpus doc frequencies,
+  total documents, per-document lengths) instead of approximations derived from
+  the matched set. Caller-supplied statistics options still override stored
+  values, and match-set derivation remains the last fallback.
+- Integration tests: search migration lifecycle, statistics round-trip, and
+  fetch-strategy equivalence on a real index.
+
+### Fixed
+
+- **Test-suite compilation was broken by Ash >= 3.33** — the new
+  `default_string_length_count` requirement was not configured in this project
+  (config/test.exs is not auto-loaded). Added
+  `config :ash, default_string_length_count: :codepoints` to `config/config.exs`
+  and `config/test.exs`.
+- **Eight search tests failed on main** (stale assertions expecting string post
+  IDs where the connection binds 16-byte uuid binaries); the assertions now
+  match the real parameter shape and the intended delete/update coverage runs
+  again.
+
 ## [1.10.1]
 
 ### Fixed

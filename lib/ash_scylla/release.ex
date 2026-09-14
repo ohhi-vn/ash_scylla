@@ -13,6 +13,8 @@
 # limitations under the License.
 
 defmodule AshScylla.Release do
+  alias AshScylla.DataLayer.SchemaMigration
+
   @moduledoc """
   Release task helpers for running AshScylla migrations in production
   without Mix installed.
@@ -265,7 +267,7 @@ defmodule AshScylla.Release do
   defp migrate_resource(repo, resource, dry_run) do
     Logger.info("AshScylla.Release: Migrating #{inspect(resource)}...")
 
-    case AshScylla.DataLayer.SchemaMigration.plan(resource, repo) do
+    case SchemaMigration.plan(resource, repo) do
       {:ok, []} ->
         Logger.info("  #{inspect(resource)}: no changes needed")
         :skipped
@@ -276,7 +278,7 @@ defmodule AshScylla.Release do
           Enum.each(statements, &Logger.info("    #{&1}"))
           :ok
         else
-          case AshScylla.DataLayer.SchemaMigration.migrate(resource, repo) do
+          case SchemaMigration.migrate(resource, repo) do
             {:ok, _} ->
               Logger.info("  #{inspect(resource)}: migrated successfully")
               :ok

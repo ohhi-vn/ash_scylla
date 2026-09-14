@@ -29,78 +29,88 @@ defmodule AshScylla.DataLayer.AggregateTest do
     def query(query, params, opts \\ []) do
       send(self(), {:ash_scylla_query, query, params, opts})
 
-      case query do
-        # --- COUNT(*) ---
-        "SELECT COUNT(*) FROM test_ks.agg_items" ->
-          {:ok, %Xandra.Page{content: [[5]]}}
-
-        "SELECT COUNT(*) FROM test_ks.agg_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: [[3]]}}
-
-        "SELECT COUNT(*) FROM test_ks.agg_items WHERE id = ?" ->
-          {:ok, %Xandra.Page{content: [[1]]}}
-
-        # --- COUNT(field) ---
-        "SELECT COUNT(age) FROM test_ks.agg_items" ->
-          {:ok, %Xandra.Page{content: [[4]]}}
-
-        "SELECT COUNT(age) FROM test_ks.agg_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: [[2]]}}
-
-        # --- SUM ---
-        "SELECT SUM(age) FROM test_ks.agg_items" ->
-          {:ok, %Xandra.Page{content: [[250]]}}
-
-        "SELECT SUM(age) FROM test_ks.agg_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: [[120]]}}
-
-        # --- AVG ---
-        "SELECT AVG(age) FROM test_ks.agg_items" ->
-          {:ok, %Xandra.Page{content: [[37.5]]}}
-
-        "SELECT AVG(age) FROM test_ks.agg_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: [[30.0]]}}
-
-        # --- MIN ---
-        "SELECT MIN(age) FROM test_ks.agg_items" ->
-          {:ok, %Xandra.Page{content: [[18]]}}
-
-        "SELECT MIN(age) FROM test_ks.agg_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: [[22]]}}
-
-        # --- MAX ---
-        "SELECT MAX(age) FROM test_ks.agg_items" ->
-          {:ok, %Xandra.Page{content: [[65]]}}
-
-        "SELECT MAX(age) FROM test_ks.agg_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: [[45]]}}
-
-        # --- Empty result ---
-        "SELECT COUNT(*) FROM test_ks.agg_items WHERE status = ?" <>
-            " AND deleted = ?" ->
-          {:ok, %Xandra.Page{content: []}}
-
-        # --- NULL result ---
-        "SELECT SUM(age) FROM test_ks.agg_items WHERE status = ?" <>
-            " AND empty = ?" ->
-          {:ok, %Xandra.Page{content: [[nil]]}}
-
-        # --- Per-record aggregate (same table) ---
-        "SELECT COUNT(*) FROM test_ks.agg_items WHERE id = ?" ->
-          {:ok, %Xandra.Page{content: [[1]]}}
-
-        "SELECT SUM(age) FROM test_ks.agg_items WHERE id = ?" ->
-          {:ok, %Xandra.Page{content: [[42]]}}
-
-        # --- Unrelated aggregate (profiles table) ---
-        "SELECT COUNT(*) FROM test_ks.profiles" ->
-          {:ok, %Xandra.Page{content: [[7]]}}
-
-        # --- fallback ---
-        _ ->
+      case count_result(query) || count_field_result(query) || sum_result(query) ||
+             avg_result(query) || min_result(query) || max_result(query) do
+        nil ->
           {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
+
+        result ->
+          result
       end
     end
+
+    # --- COUNT(*) ---
+    defp count_result("SELECT COUNT(*) FROM test_ks.agg_items"),
+      do: {:ok, %Xandra.Page{content: [[5]]}}
+
+    defp count_result("SELECT COUNT(*) FROM test_ks.agg_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: [[3]]}}
+
+    defp count_result("SELECT COUNT(*) FROM test_ks.agg_items WHERE id = ?"),
+      do: {:ok, %Xandra.Page{content: [[1]]}}
+
+    defp count_result(
+           "SELECT COUNT(*) FROM test_ks.agg_items WHERE status = ?" <> " AND deleted = ?"
+         ),
+         do: {:ok, %Xandra.Page{content: []}}
+
+    defp count_result("SELECT COUNT(*) FROM test_ks.profiles"),
+      do: {:ok, %Xandra.Page{content: [[7]]}}
+
+    defp count_result(_), do: nil
+
+    # --- COUNT(field) ---
+    defp count_field_result("SELECT COUNT(age) FROM test_ks.agg_items"),
+      do: {:ok, %Xandra.Page{content: [[4]]}}
+
+    defp count_field_result("SELECT COUNT(age) FROM test_ks.agg_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: [[2]]}}
+
+    defp count_field_result(_), do: nil
+
+    # --- SUM ---
+    defp sum_result("SELECT SUM(age) FROM test_ks.agg_items"),
+      do: {:ok, %Xandra.Page{content: [[250]]}}
+
+    defp sum_result("SELECT SUM(age) FROM test_ks.agg_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: [[120]]}}
+
+    defp sum_result(
+           "SELECT SUM(age) FROM test_ks.agg_items WHERE status = ?" <> " AND empty = ?"
+         ),
+         do: {:ok, %Xandra.Page{content: [[nil]]}}
+
+    defp sum_result("SELECT SUM(age) FROM test_ks.agg_items WHERE id = ?"),
+      do: {:ok, %Xandra.Page{content: [[42]]}}
+
+    defp sum_result(_), do: nil
+
+    # --- AVG ---
+    defp avg_result("SELECT AVG(age) FROM test_ks.agg_items"),
+      do: {:ok, %Xandra.Page{content: [[37.5]]}}
+
+    defp avg_result("SELECT AVG(age) FROM test_ks.agg_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: [[30.0]]}}
+
+    defp avg_result(_), do: nil
+
+    # --- MIN ---
+    defp min_result("SELECT MIN(age) FROM test_ks.agg_items"),
+      do: {:ok, %Xandra.Page{content: [[18]]}}
+
+    defp min_result("SELECT MIN(age) FROM test_ks.agg_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: [[22]]}}
+
+    defp min_result(_), do: nil
+
+    # --- MAX ---
+    defp max_result("SELECT MAX(age) FROM test_ks.agg_items"),
+      do: {:ok, %Xandra.Page{content: [[65]]}}
+
+    defp max_result("SELECT MAX(age) FROM test_ks.agg_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: [[45]]}}
+
+    defp max_result(_), do: nil
   end
 
   # ---------------------------------------------------------------------------

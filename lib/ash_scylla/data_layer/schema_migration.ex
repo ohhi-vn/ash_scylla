@@ -239,39 +239,48 @@ defmodule AshScylla.DataLayer.SchemaMigration do
         columns =
           result
           |> Map.get(:content, [])
-          |> Enum.map(fn row ->
-            # Xandra returns rows as lists; map them to column-name-keyed maps
-            # using the result's column metadata.
-            row_map =
-              case Map.get(result, :columns) do
-                nil ->
-                  row
-
-                cols when is_list(cols) ->
-                  cols
-                  |> Enum.map(fn
-                    {_ks, _tbl, name, _type} -> name
-                    {_ks, _tbl, name} -> name
-                    name when is_binary(name) -> name
-                  end)
-                  |> Enum.zip(row)
-                  |> Map.new()
-              end
-
-            %{
-              name: row_map["column_name"],
-              type: row_map["type"],
-              kind: row_map["kind"],
-              position: row_map["position"],
-              clustering_order: row_map["clustering_order"]
-            }
-          end)
+          |> Enum.map(&column_from_row(result, &1))
 
         {:ok, %{columns: columns, keyspace: keyspace, table: table_name}}
 
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # Xandra returns rows as lists; map them to column-name-keyed maps
+  # using the result's column metadata.
+  defp column_from_row(result, row) do
+    row_map = row_to_column_map(result, row)
+
+    %{
+      name: row_map["column_name"],
+      type: row_map["type"],
+      kind: row_map["kind"],
+      position: row_map["position"],
+      clustering_order: row_map["clustering_order"]
+    }
+  end
+
+  defp row_to_column_map(result, row) do
+    case Map.get(result, :columns) do
+      nil ->
+        row
+
+      cols when is_list(cols) ->
+        zip_row_columns(cols, row)
+    end
+  end
+
+  defp zip_row_columns(cols, row) do
+    cols
+    |> Enum.map(fn
+      {_ks, _tbl, name, _type} -> name
+      {_ks, _tbl, name} -> name
+      name when is_binary(name) -> name
+    end)
+    |> Enum.zip(row)
+    |> Map.new()
   end
 
   @doc """

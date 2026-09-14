@@ -6,7 +6,9 @@ defmodule AshScylla.Search.Indexer.Deleter do
   maps from `search_post_fields`.
   """
 
+  alias AshScylla.DataLayer.Types
   alias AshScylla.Identifier
+  alias AshScylla.Search.DocStats
   alias AshScylla.Search.Storage
 
   @doc """
@@ -21,11 +23,16 @@ defmodule AshScylla.Search.Indexer.Deleter do
   def delete(repo, keyspace, post_id) do
     with {:ok, uuid} <- Identifier.validate_uuid(post_id),
          {:ok, field_maps} <- Storage.fetch_field_maps(repo, keyspace, uuid) do
-      terms = Storage.sum_field_maps(field_maps) |> Map.keys()
+      term_freqs = Storage.sum_field_maps(field_maps) |> Map.to_list()
 
-      case delete_postings(repo, keyspace, uuid, terms) do
-        :ok -> delete_all_field_rows(repo, keyspace, uuid)
-        {:error, _} = error -> error
+      case delete_postings(repo, keyspace, uuid, Enum.map(term_freqs, &elem(&1, 0))) do
+        :ok ->
+          with :ok <- delete_all_field_rows(repo, keyspace, uuid) do
+            DocStats.remove_document(repo, keyspace, uuid, term_freqs)
+          end
+
+        {:error, _} = error ->
+          error
       end
     end
   end
@@ -58,8 +65,14 @@ defmodule AshScylla.Search.Indexer.Deleter do
           end
         end)
 
-      with :ok <- apply_field_removal(repo, keyspace, uuid, deletes, upserts) do
-        delete_one_field_row(repo, keyspace, uuid, field)
+      with :ok <- apply_field_removal(repo, keyspace, uuid, deletes, upserts),
+           :ok <- delete_one_field_row(repo, keyspace, uuid, field) do
+        # Terms this field alone carried no longer match the document;
+        # the doc length drops by this field's total contribution.
+        df_deltas = Enum.map(deletes, fn term -> {term, -1} end)
+        length_delta = -Enum.sum(Map.values(field_map))
+
+        DocStats.apply_update(repo, keyspace, uuid, df_deltas, length_delta)
       end
     end
   end
@@ -132,7 +145,7 @@ defmodule AshScylla.Search.Indexer.Deleter do
   # Xandra binds uuid params as 16-byte binaries; uuid strings must be
   # converted the same way the data layer does for resource queries.
   defp uuid_param(uuid) do
-    case AshScylla.DataLayer.Types.uuid_string_to_binary(uuid) do
+    case Types.uuid_string_to_binary(uuid) do
       {:ok, binary} -> binary
       :error -> uuid
     end

@@ -140,31 +140,33 @@ defmodule AshScylla.Connection do
   @spec get_conn(module() | atom()) :: t() | nil
   def get_conn(name \\ __MODULE__) do
     case name do
-      name when is_atom(name) ->
-        # Fast path: read from :persistent_term, avoiding a GenServer.call
-        # per query. Fall back to the GenServer when the cache is missing
-        # or the process is no longer alive.
-        case :persistent_term.get(persistent_key(name), :missing) do
-          %__MODULE__{} = conn ->
-            case Process.whereis(name) do
-              pid when is_pid(pid) and pid == conn.conn ->
-                if Process.alive?(pid), do: conn, else: do_get_conn(pid, name)
-
-              _ ->
-                do_get_conn(nil, name)
-            end
-
-          _ ->
-            do_get_conn(nil, name)
-        end
-
-      _ ->
-        nil
+      name when is_atom(name) -> cached_conn(name)
+      _ -> nil
     end
   rescue
     _ -> nil
   catch
     _, _ -> nil
+  end
+
+  # Fast path: read from :persistent_term, avoiding a GenServer.call
+  # per query. Fall back to the GenServer when the cache is missing
+  # or the process is no longer alive.
+  defp cached_conn(name) do
+    case :persistent_term.get(persistent_key(name), :missing) do
+      %__MODULE__{} = conn -> cached_conn(name, conn)
+      _ -> do_get_conn(nil, name)
+    end
+  end
+
+  defp cached_conn(name, conn) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid == conn.conn ->
+        if Process.alive?(pid), do: conn, else: do_get_conn(pid, name)
+
+      _ ->
+        do_get_conn(nil, name)
+    end
   end
 
   defp do_get_conn(pid, name) do
@@ -211,9 +213,11 @@ defmodule AshScylla.Connection do
         params,
         opts
       ) do
+    params = simple_query_params(query, params)
+
     case Keyword.pop(opts, :keyspace) do
       {nil, opts} ->
-        execute_module(cluster?).execute(conn, query, typed_params(params), opts)
+        execute_module(cluster?).execute(conn, query, params, opts)
 
       {keyspace, opts} ->
         validate_keyspace!(keyspace)
@@ -222,7 +226,7 @@ defmodule AshScylla.Connection do
           # The connection's session is already on the requested keyspace and
           # the statement uses fully-qualified `keyspace.table` names, so the
           # extra `USE` round-trip adds no correctness — only latency.
-          execute_module(cluster?).execute(conn, query, typed_params(params), opts)
+          execute_module(cluster?).execute(conn, query, params, opts)
         else
           # Try USE first, but if it fails (e.g. keyspace doesn't exist yet),
           # still attempt the actual statement. Statements like CREATE KEYSPACE
@@ -234,10 +238,10 @@ defmodule AshScylla.Connection do
                  []
                ) do
             {:ok, _} ->
-              execute_module(cluster?).execute(conn, query, typed_params(params), opts)
+              execute_module(cluster?).execute(conn, query, params, opts)
 
             {:error, _} ->
-              execute_module(cluster?).execute(conn, query, typed_params(params), opts)
+              execute_module(cluster?).execute(conn, query, params, opts)
           end
         end
     end
@@ -276,6 +280,11 @@ defmodule AshScylla.Connection do
         end
     end
   end
+
+  # Xandra 0.19+ requires typed `{type, value}` tuples for *simple* queries,
+  # but prepared statements carry their own column specs and expect raw values.
+  defp simple_query_params(%Xandra.Prepared{}, params), do: params
+  defp simple_query_params(_query, params), do: typed_params(params)
 
   @doc """
   Converts raw Elixir values to typed Xandra params.
@@ -337,7 +346,7 @@ defmodule AshScylla.Connection do
           conn_struct.conn,
           conn_struct.cluster?,
           cql,
-          typed_params(params),
+          simple_query_params(cql, params),
           opts,
           List.wrap(page.content),
           page.paging_state
@@ -397,9 +406,11 @@ defmodule AshScylla.Connection do
         params,
         opts
       ) do
+    params = simple_query_params(query, params)
+
     case Keyword.pop(opts, :keyspace) do
       {nil, opts} ->
-        execute_module(cluster?).execute!(conn, query, typed_params(params), opts)
+        execute_module(cluster?).execute!(conn, query, params, opts)
 
       {keyspace, opts} ->
         validate_keyspace!(keyspace)
@@ -408,7 +419,7 @@ defmodule AshScylla.Connection do
           # See query/4 struct clause: skip the redundant USE round-trip when
           # the session is already on the keyspace and the statement is fully
           # qualified.
-          execute_module(cluster?).execute!(conn, query, typed_params(params), opts)
+          execute_module(cluster?).execute!(conn, query, params, opts)
         else
           case execute_module(cluster?).execute(
                  conn,
@@ -416,10 +427,10 @@ defmodule AshScylla.Connection do
                  []
                ) do
             {:ok, _} ->
-              execute_module(cluster?).execute!(conn, query, typed_params(params), opts)
+              execute_module(cluster?).execute!(conn, query, params, opts)
 
             {:error, _} ->
-              execute_module(cluster?).execute!(conn, query, typed_params(params), opts)
+              execute_module(cluster?).execute!(conn, query, params, opts)
           end
         end
     end
@@ -477,10 +488,20 @@ defmodule AshScylla.Connection do
   # When in doubt, we keep issuing `USE` (the previous behavior).
   defp skip_use?(%__MODULE__{keyspace: keyspace, keyspace_used: true}, keyspace, query)
        when is_binary(keyspace) do
-    :nomatch != :binary.match(query, keyspace <> ".")
+    statement = statement_text(query)
+
+    is_binary(statement) and :nomatch != :binary.match(statement, keyspace <> ".")
   end
 
   defp skip_use?(_, _, _), do: false
+
+  # Prepared statements store the CQL text in their `statement` field; anything
+  # else (e.g. batches) cannot be inspected, so the USE round-trip is kept.
+  defp statement_text(%Xandra.Prepared{statement: statement}) when is_binary(statement),
+    do: statement
+
+  defp statement_text(statement) when is_binary(statement), do: statement
+  defp statement_text(_), do: nil
 
   @doc "Prepares a CQL statement, raising on error."
   @spec prepare!(t() | module(), String.t(), keyword()) :: Xandra.Prepared.t() | no_return()

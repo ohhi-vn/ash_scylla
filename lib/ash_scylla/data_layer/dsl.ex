@@ -179,6 +179,7 @@ defmodule AshScylla.DataLayer.Dsl do
   - **Multitenancy** - Context-based and attribute-based strategies (Ash 3.0)
   """
 
+  alias AshScylla.DataLayer.Dsl
   alias AshScylla.DataLayer.SecondaryIndex
 
   @doc """
@@ -441,18 +442,16 @@ defmodule AshScylla.DataLayer.Dsl do
     index_config =
       case args do
         [column] when is_atom(column) ->
-          quote do: AshScylla.DataLayer.Dsl.parse_secondary_index(unquote(column))
+          quote do: unquote(Dsl).parse_secondary_index(unquote(column))
 
         [columns] when is_list(columns) ->
-          quote do: AshScylla.DataLayer.Dsl.parse_secondary_index(unquote(columns))
+          quote do: unquote(Dsl).parse_secondary_index(unquote(columns))
 
         [{column, opts}] when is_atom(column) ->
-          quote do:
-                  AshScylla.DataLayer.Dsl.parse_secondary_index({unquote(column), unquote(opts)})
+          quote do: unquote(Dsl).parse_secondary_index({unquote(column), unquote(opts)})
 
         [column, opts] when is_atom(column) and is_list(opts) ->
-          quote do:
-                  AshScylla.DataLayer.Dsl.parse_secondary_index({unquote(column), unquote(opts)})
+          quote do: unquote(Dsl).parse_secondary_index({unquote(column), unquote(opts)})
       end
 
     dsl_call(:__add_secondary_index__, meta, index_config)

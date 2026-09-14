@@ -24,6 +24,7 @@ defmodule AshScylla.Search.Indexer do
 
   alias AshScylla.Identifier
   alias AshScylla.Search.Analyzer
+  alias AshScylla.Search.DocStats
   alias AshScylla.Search.Indexer.{Builder, Deleter, Updater}
   alias AshScylla.Search.Storage
 
@@ -40,9 +41,17 @@ defmodule AshScylla.Search.Indexer do
   """
   @spec index(module(), String.t(), String.t(), field_map(), keyword()) :: :ok | {:error, term()}
   def index(repo, keyspace, post_id, fields, opts \\ []) when is_map(fields) do
-    with {:ok, uuid} <- Identifier.validate_uuid(post_id) do
-      analyzed = analyze_fields(fields, opts)
-      Builder.index(repo, keyspace, uuid, analyzed)
+    with {:ok, uuid} <- Identifier.validate_uuid(post_id),
+         analyzed = analyze_fields(fields, opts),
+         :ok <- Builder.index(repo, keyspace, uuid, analyzed) do
+      term_freqs = Storage.sum_field_maps(analyzed) |> Map.to_list()
+
+      # An empty document writes nothing; statistics must not count it.
+      if term_freqs == [] do
+        :ok
+      else
+        DocStats.record_document(repo, keyspace, uuid, term_freqs)
+      end
     end
   end
 
@@ -83,10 +92,35 @@ defmodule AshScylla.Search.Indexer do
       if nothing_changed? do
         :ok
       else
-        Updater.apply_diff(repo, keyspace, uuid, upserts, deletes, provided)
+        with :ok <- Updater.apply_diff(repo, keyspace, uuid, upserts, deletes, provided) do
+          df_deltas = df_deltas(merged_old, merged_new)
+          length_delta = sum_tfs(Map.to_list(merged_new)) - sum_tfs(Map.to_list(merged_old))
+
+          DocStats.apply_update(repo, keyspace, uuid, df_deltas, length_delta)
+        end
       end
     end
   end
+
+  # Document frequency counts documents containing a term, so it changes only
+  # when a term appears or disappears entirely — not on frequency changes.
+  defp df_deltas(merged_old, merged_new) do
+    all_terms =
+      MapSet.union(MapSet.new(Map.keys(merged_old)), MapSet.new(Map.keys(merged_new)))
+
+    Enum.flat_map(all_terms, fn term ->
+      old_tf = Map.get(merged_old, term, 0)
+      new_tf = Map.get(merged_new, term, 0)
+
+      cond do
+        old_tf == 0 and new_tf > 0 -> [{term, 1}]
+        old_tf > 0 and new_tf == 0 -> [{term, -1}]
+        true -> []
+      end
+    end)
+  end
+
+  defp sum_tfs(term_freqs), do: Enum.reduce(term_freqs, 0, fn {_t, tf}, acc -> acc + tf end)
 
   # Terms whose merged total dropped to zero are deleted; every other change
   # (new terms, frequency changes in either direction) is upserted.

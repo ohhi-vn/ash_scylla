@@ -41,184 +41,194 @@ defmodule AshScylla.DataLayer.BugFixesTest do
       raw_params = unwrap_params(params)
       send(self(), {:ash_scylla_query, query, raw_params, opts})
 
-      case query do
-        # --- batch ---
-        "BEGIN BATCH" <> _ ->
-          {:ok, %Xandra.Void{}}
+      case batch_or_insert_result(query) || update_or_delete_result(query) ||
+             select_result(query, raw_params) do
+        nil ->
+          {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
 
-        # --- inserts ---
-        "INSERT INTO test_ks.bug_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+        result ->
+          result
+      end
+    end
 
-        "INSERT INTO test_ks.float_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    # --- batch ---
+    defp batch_or_insert_result("BEGIN BATCH" <> _), do: {:ok, %Xandra.Void{}}
 
-        "INSERT INTO test_ks.struct_pk_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    # --- inserts ---
+    defp batch_or_insert_result("INSERT INTO test_ks.bug_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        "INSERT INTO test_ks.uuid_v7_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    defp batch_or_insert_result("INSERT INTO test_ks.float_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        # --- updates ---
-        "UPDATE test_ks.bug_items SET" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    defp batch_or_insert_result("INSERT INTO test_ks.struct_pk_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        "UPDATE test_ks.float_items SET" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    defp batch_or_insert_result("INSERT INTO test_ks.uuid_v7_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        "UPDATE test_ks.struct_pk_items SET" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    defp batch_or_insert_result(_), do: nil
 
-        # --- deletes ---
-        "DELETE FROM test_ks.bug_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    # --- updates ---
+    defp update_or_delete_result("UPDATE test_ks.bug_items SET" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        "DELETE FROM test_ks.float_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    defp update_or_delete_result("UPDATE test_ks.float_items SET" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        "DELETE FROM test_ks.struct_pk_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
+    defp update_or_delete_result("UPDATE test_ks.struct_pk_items SET" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-        # --- selects with LIMIT on secondary index ---
-        "SELECT * FROM test_ks.bug_items WHERE" <> _ ->
-          [_status, limit] = raw_params
+    # --- deletes ---
+    defp update_or_delete_result("DELETE FROM test_ks.bug_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
 
-          rows = [
-            [uuid_bin("550e8400-e29b-41d4-a716-446655440001"), "Alice", "public", 100],
-            [uuid_bin("550e8400-e29b-41d4-a716-446655440002"), "Bob", "private", 200],
-            [uuid_bin("550e8400-e29b-41d4-a716-446655440003"), "Charlie", "friends", 50]
+    defp update_or_delete_result("DELETE FROM test_ks.float_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
+
+    defp update_or_delete_result("DELETE FROM test_ks.struct_pk_items" <> _),
+      do: {:ok, %Xandra.Page{content: []}}
+
+    defp update_or_delete_result(_), do: nil
+
+    # --- selects ---
+    defp select_result("SELECT * FROM test_ks.bug_items WHERE" <> _, raw_params) do
+      [_status, limit] = raw_params
+
+      rows = [
+        [uuid_bin("550e8400-e29b-41d4-a716-446655440001"), "Alice", "public", 100],
+        [uuid_bin("550e8400-e29b-41d4-a716-446655440002"), "Bob", "private", 200],
+        [uuid_bin("550e8400-e29b-41d4-a716-446655440003"), "Charlie", "friends", 50]
+      ]
+
+      # Apply limit if present
+      rows = if is_integer(limit), do: Enum.take(rows, limit), else: rows
+
+      {:ok,
+       %Xandra.Page{
+         content: rows,
+         columns: ["id", "name", "privacy", "score"]
+       }}
+    end
+
+    # --- selects without LIMIT (for PK fetch) ---
+    defp select_result("SELECT * FROM test_ks.bug_items WHERE id = ? LIMIT 1", raw_params) do
+      [id] = raw_params
+
+      {:ok,
+       %Xandra.Page{
+         content: [[id, "Alice", "public", 100]],
+         columns: ["id", "name", "privacy", "score"]
+       }}
+    end
+
+    defp select_result("SELECT * FROM test_ks.float_items WHERE id = ? LIMIT 1", raw_params) do
+      [id] = raw_params
+
+      {:ok,
+       %Xandra.Page{
+         content: [[id, "Run", 10.5, 100.0, 50.0]],
+         columns: ["id", "name", "speed", "distance", "elevation"]
+       }}
+    end
+
+    defp select_result("SELECT * FROM test_ks.float_items WHERE name = ?" <> _, _raw_params) do
+      {:ok,
+       %Xandra.Page{
+         content: [
+           [uuid_bin("550e8400-e29b-41d4-a716-446655440099"), "Run", 10.5, 100.0, 50.0]
+         ],
+         columns: ["id", "name", "speed", "distance", "elevation"]
+       }}
+    end
+
+    defp select_result("SELECT * FROM test_ks.struct_pk_items WHERE" <> _, raw_params) do
+      [id] = raw_params
+
+      {:ok,
+       %Xandra.Page{
+         content: [[id, "Alice", "game-1"]],
+         columns: ["id", "name", "game_id"]
+       }}
+    end
+
+    # --- selects on UUID-typed columns (regression for uuid marshaling) ---
+    defp select_result("SELECT * FROM test_ks.uuid_items WHERE" <> _, _raw_params) do
+      {:ok,
+       %Xandra.Page{
+         content: [
+           [
+             uuid_bin("550e8400-e29b-41d4-a716-446655440001"),
+             uuid_bin("550e8400-e29b-41d4-a716-446655440099"),
+             uuid_bin("550e8400-e29b-41d4-a716-446655440098"),
+             10.5
+           ]
+         ],
+         columns: ["id", "game_id", "user_id", "speed"]
+       }}
+    end
+
+    # --- selects on :uuid_v7 columns (regression for uuid_v7 marshaling) ---
+    defp select_result("SELECT * FROM test_ks.uuid_v7_items WHERE" <> _, _raw_params) do
+      {:ok,
+       %Xandra.Page{
+         content: [
+           [
+             uuid_bin("550e8400-e29b-41d4-a716-446655440001"),
+             uuid_bin("550e8400-e29b-41d4-a716-446655440099"),
+             uuid_bin("550e8400-e29b-41d4-a716-446655440098"),
+             false
+           ]
+         ],
+         columns: ["id", "from_user_id", "to_user_id", "deleted"]
+       }}
+    end
+
+    # --- selects for OR split sibling conjunct preservation (Bug 12) ---
+    defp select_result("SELECT * FROM test_ks.game_members WHERE" <> _, raw_params) do
+      {:ok,
+       %Xandra.Page{
+         content: game_member_rows(raw_params),
+         columns: ["id", "game_id", "user_id", "privacy"]
+       }}
+    end
+
+    defp select_result(_, _), do: nil
+
+    defp game_member_rows(raw_params) do
+      case raw_params do
+        ["game-1", :public] ->
+          [
+            [uuid_bin("550e8400-e29b-41d4-a716-446655440001"), "game-1", "user-a", "public"]
           ]
 
-          # Apply limit if present
-          rows =
-            if is_integer(limit) do
-              Enum.take(rows, limit)
-            else
-              rows
-            end
+        ["game-1", :friends] ->
+          [
+            [
+              uuid_bin("550e8400-e29b-41d4-a716-446655440002"),
+              "game-1",
+              "user-b",
+              "friends"
+            ]
+          ]
 
-          {:ok,
-           %Xandra.Page{
-             content: rows,
-             columns: ["id", "name", "privacy", "score"]
-           }}
+        ["game-2", :public] ->
+          [
+            [uuid_bin("550e8400-e29b-41d4-a716-446655440003"), "game-2", "user-a", "public"]
+          ]
 
-        # --- selects without LIMIT (for PK fetch) ---
-        "SELECT * FROM test_ks.bug_items WHERE id = ? LIMIT 1" ->
-          [id] = raw_params
+        ["game-2", :friends] ->
+          [
+            [
+              uuid_bin("550e8400-e29b-41d4-a716-446655440004"),
+              "game-2",
+              "user-d",
+              "friends"
+            ]
+          ]
 
-          {:ok,
-           %Xandra.Page{
-             content: [[id, "Alice", "public", 100]],
-             columns: ["id", "name", "privacy", "score"]
-           }}
-
-        "SELECT * FROM test_ks.float_items WHERE id = ? LIMIT 1" ->
-          [id] = raw_params
-
-          {:ok,
-           %Xandra.Page{
-             content: [[id, "Run", 10.5, 100.0, 50.0]],
-             columns: ["id", "name", "speed", "distance", "elevation"]
-           }}
-
-        "SELECT * FROM test_ks.float_items WHERE name = ?" <> _ ->
-          [_name] = raw_params
-
-          {:ok,
-           %Xandra.Page{
-             content: [
-               [uuid_bin("550e8400-e29b-41d4-a716-446655440099"), "Run", 10.5, 100.0, 50.0]
-             ],
-             columns: ["id", "name", "speed", "distance", "elevation"]
-           }}
-
-        "SELECT * FROM test_ks.struct_pk_items WHERE" <> _ ->
-          [id] = raw_params
-
-          {:ok,
-           %Xandra.Page{
-             content: [[id, "Alice", "game-1"]],
-             columns: ["id", "name", "game_id"]
-           }}
-
-        # --- selects on UUID-typed columns (regression for uuid marshaling) ---
-        "SELECT * FROM test_ks.uuid_items WHERE" <> _ ->
-          {:ok,
-           %Xandra.Page{
-             content: [
-               [
-                 uuid_bin("550e8400-e29b-41d4-a716-446655440001"),
-                 uuid_bin("550e8400-e29b-41d4-a716-446655440099"),
-                 uuid_bin("550e8400-e29b-41d4-a716-446655440098"),
-                 10.5
-               ]
-             ],
-             columns: ["id", "game_id", "user_id", "speed"]
-           }}
-
-        # --- selects on :uuid_v7 columns (regression for uuid_v7 marshaling) ---
-        "SELECT * FROM test_ks.uuid_v7_items WHERE" <> _ ->
-          {:ok,
-           %Xandra.Page{
-             content: [
-               [
-                 uuid_bin("550e8400-e29b-41d4-a716-446655440001"),
-                 uuid_bin("550e8400-e29b-41d4-a716-446655440099"),
-                 uuid_bin("550e8400-e29b-41d4-a716-446655440098"),
-                 false
-               ]
-             ],
-             columns: ["id", "from_user_id", "to_user_id", "deleted"]
-           }}
-
-        # --- selects for OR split sibling conjunct preservation (Bug 12) ---
-        "SELECT * FROM test_ks.game_members WHERE" <> _ ->
-          rows =
-            case raw_params do
-              ["game-1", :public] ->
-                [
-                  [uuid_bin("550e8400-e29b-41d4-a716-446655440001"), "game-1", "user-a", "public"]
-                ]
-
-              ["game-1", :friends] ->
-                [
-                  [
-                    uuid_bin("550e8400-e29b-41d4-a716-446655440002"),
-                    "game-1",
-                    "user-b",
-                    "friends"
-                  ]
-                ]
-
-              ["game-2", :public] ->
-                [
-                  [uuid_bin("550e8400-e29b-41d4-a716-446655440003"), "game-2", "user-a", "public"]
-                ]
-
-              ["game-2", :friends] ->
-                [
-                  [
-                    uuid_bin("550e8400-e29b-41d4-a716-446655440004"),
-                    "game-2",
-                    "user-d",
-                    "friends"
-                  ]
-                ]
-
-              _ ->
-                []
-            end
-
-          {:ok,
-           %Xandra.Page{
-             content: rows,
-             columns: ["id", "game_id", "user_id", "privacy"]
-           }}
-
-        # --- fallback ---
         _ ->
-          {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
+          []
       end
     end
   end

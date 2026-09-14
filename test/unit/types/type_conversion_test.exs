@@ -139,141 +139,23 @@ defmodule AshScylla.TypeConversionTest do
 
         send(self(), {:type_query, query, raw_params, opts})
 
+        case roundtrip_result(query, raw_params) do
+          nil ->
+            {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
+
+          result ->
+            result
+        end
+      end
+
+      defp roundtrip_result(query, raw_params) do
         cond do
           String.contains?(query, "INSERT INTO") and String.contains?(query, "type_roundtrip") ->
             {:ok, %Xandra.Page{content: []}}
 
           String.contains?(query, "SELECT * FROM") and String.contains?(query, "type_roundtrip") and
               String.contains?(query, "WHERE id = ?") ->
-            [id] = raw_params
-
-            row =
-              case id do
-                "roundtrip-id-1" ->
-                  %{
-                    id: "roundtrip-id-1",
-                    name: "Round Trip",
-                    age: 25,
-                    score: 4.5,
-                    rating: 8.75,
-                    is_active: true,
-                    bio: "Testing type round-trip",
-                    count: 1000,
-                    small_val: 127,
-                    tiny_val: 99,
-                    ip_address: "192.168.1.1",
-                    birth_date: ~D[2000-01-01],
-                    lunch_time: ~T[12:00:00],
-                    last_login: ~U[2024-06-15 08:30:00Z],
-                    settings: %{"language" => "elixir"},
-                    tags: ["test", "types"],
-                    metadata_blob: <<0, 255, 128>>
-                  }
-
-                "boundary-id" ->
-                  %{
-                    id: "boundary-id",
-                    name: "Boundaries",
-                    age: 9_007_199_254_740_991,
-                    small_val: 32_767,
-                    tiny_val: 255,
-                    score: 1.0,
-                    rating: 1.0,
-                    is_active: true,
-                    birth_date: ~D[2024-01-01],
-                    lunch_time: ~T[00:00:00],
-                    last_login: ~U[2024-01-01 00:00:00Z],
-                    settings: nil,
-                    tags: nil,
-                    metadata_blob: nil
-                  }
-
-                "empty-col-id" ->
-                  %{
-                    id: "empty-col-id",
-                    name: "Empty",
-                    age: nil,
-                    score: nil,
-                    rating: nil,
-                    is_active: nil,
-                    bio: nil,
-                    count: nil,
-                    small_val: nil,
-                    tiny_val: nil,
-                    ip_address: nil,
-                    birth_date: nil,
-                    lunch_time: nil,
-                    last_login: nil,
-                    settings: %{},
-                    tags: [],
-                    metadata_blob: <<>>
-                  }
-
-                "update-type-id" ->
-                  %{
-                    id: "update-type-id",
-                    name: "Updated",
-                    age: 35,
-                    score: 9.99,
-                    rating: 1.0,
-                    is_active: true,
-                    bio: nil,
-                    count: nil,
-                    small_val: nil,
-                    tiny_val: nil,
-                    ip_address: nil,
-                    birth_date: ~D[1995-12-25],
-                    lunch_time: nil,
-                    last_login: ~U[2024-12-01 00:00:00Z],
-                    settings: %{"theme" => "light"},
-                    tags: ["updated"],
-                    metadata_blob: nil
-                  }
-
-                "nil-fields-id" ->
-                  %{
-                    id: "nil-fields-id",
-                    name: "Nullable",
-                    age: nil,
-                    score: nil,
-                    rating: nil,
-                    is_active: nil,
-                    bio: nil,
-                    count: nil,
-                    small_val: nil,
-                    tiny_val: nil,
-                    ip_address: nil,
-                    birth_date: nil,
-                    lunch_time: nil,
-                    last_login: nil,
-                    settings: nil,
-                    tags: nil,
-                    metadata_blob: nil
-                  }
-
-                _ ->
-                  %{
-                    id: id,
-                    name: "Generic",
-                    age: 0,
-                    score: 0.0,
-                    rating: 0.0,
-                    is_active: false,
-                    bio: "",
-                    count: 0,
-                    small_val: 0,
-                    tiny_val: 0,
-                    ip_address: nil,
-                    birth_date: nil,
-                    lunch_time: nil,
-                    last_login: nil,
-                    settings: nil,
-                    tags: nil,
-                    metadata_blob: nil
-                  }
-              end
-
-            {:ok, %Xandra.Page{content: [row]}}
+            {:ok, %Xandra.Page{content: [row_for_id(hd(raw_params))]}}
 
           String.contains?(query, "UPDATE") and String.contains?(query, "type_roundtrip") ->
             {:ok, %Xandra.Page{content: []}}
@@ -281,12 +163,146 @@ defmodule AshScylla.TypeConversionTest do
           String.contains?(query, "DELETE") and String.contains?(query, "type_roundtrip") ->
             {:ok, %Xandra.Page{content: []}}
 
-          String.contains?(query, "SELECT") and String.contains?(query, "WHERE") ->
-            {:ok, %Xandra.Page{content: [%{id: "filtered", name: "Filtered"}]}}
-
           true ->
-            {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
+            filtered_result(query)
         end
+      end
+
+      defp filtered_result(query) do
+        if String.contains?(query, "SELECT") and String.contains?(query, "WHERE") do
+          {:ok, %Xandra.Page{content: [%{id: "filtered", name: "Filtered"}]}}
+        else
+          {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
+        end
+      end
+
+      defp row_for_id("roundtrip-id-1") do
+        %{
+          id: "roundtrip-id-1",
+          name: "Round Trip",
+          age: 25,
+          score: 4.5,
+          rating: 8.75,
+          is_active: true,
+          bio: "Testing type round-trip",
+          count: 1000,
+          small_val: 127,
+          tiny_val: 99,
+          ip_address: "192.168.1.1",
+          birth_date: ~D[2000-01-01],
+          lunch_time: ~T[12:00:00],
+          last_login: ~U[2024-06-15 08:30:00Z],
+          settings: %{"language" => "elixir"},
+          tags: ["test", "types"],
+          metadata_blob: <<0, 255, 128>>
+        }
+      end
+
+      defp row_for_id("boundary-id") do
+        %{
+          id: "boundary-id",
+          name: "Boundaries",
+          age: 9_007_199_254_740_991,
+          small_val: 32_767,
+          tiny_val: 255,
+          score: 1.0,
+          rating: 1.0,
+          is_active: true,
+          birth_date: ~D[2024-01-01],
+          lunch_time: ~T[00:00:00],
+          last_login: ~U[2024-01-01 00:00:00Z],
+          settings: nil,
+          tags: nil,
+          metadata_blob: nil
+        }
+      end
+
+      defp row_for_id("empty-col-id") do
+        %{
+          id: "empty-col-id",
+          name: "Empty",
+          age: nil,
+          score: nil,
+          rating: nil,
+          is_active: nil,
+          bio: nil,
+          count: nil,
+          small_val: nil,
+          tiny_val: nil,
+          ip_address: nil,
+          birth_date: nil,
+          lunch_time: nil,
+          last_login: nil,
+          settings: %{},
+          tags: [],
+          metadata_blob: <<>>
+        }
+      end
+
+      defp row_for_id("update-type-id") do
+        %{
+          id: "update-type-id",
+          name: "Updated",
+          age: 35,
+          score: 9.99,
+          rating: 1.0,
+          is_active: true,
+          bio: nil,
+          count: nil,
+          small_val: nil,
+          tiny_val: nil,
+          ip_address: nil,
+          birth_date: ~D[1995-12-25],
+          lunch_time: nil,
+          last_login: ~U[2024-12-01 00:00:00Z],
+          settings: %{"theme" => "light"},
+          tags: ["updated"],
+          metadata_blob: nil
+        }
+      end
+
+      defp row_for_id("nil-fields-id") do
+        %{
+          id: "nil-fields-id",
+          name: "Nullable",
+          age: nil,
+          score: nil,
+          rating: nil,
+          is_active: nil,
+          bio: nil,
+          count: nil,
+          small_val: nil,
+          tiny_val: nil,
+          ip_address: nil,
+          birth_date: nil,
+          lunch_time: nil,
+          last_login: nil,
+          settings: nil,
+          tags: nil,
+          metadata_blob: nil
+        }
+      end
+
+      defp row_for_id(id) do
+        %{
+          id: id,
+          name: "Generic",
+          age: 0,
+          score: 0.0,
+          rating: 0.0,
+          is_active: false,
+          bio: "",
+          count: 0,
+          small_val: 0,
+          tiny_val: 0,
+          ip_address: nil,
+          birth_date: nil,
+          lunch_time: nil,
+          last_login: nil,
+          settings: nil,
+          tags: nil,
+          metadata_blob: nil
+        }
       end
     end
 

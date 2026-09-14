@@ -44,6 +44,7 @@ defmodule AshScylla.Repo do
   - `:disable_lwt?` - Disable lightweight transactions even when resource config enables them (default: false)
   - `:disable_atomic_actions?` - Disable atomic action support (default: false)
   - `:installed_extensions` - List of installed ScyllaDB extensions (e.g. `[:lwt]`)
+  - `:search_enabled` - Include the search engine tables in migration generation and maintenance (default: false)
   """
 
   @type config :: keyword()
@@ -55,6 +56,15 @@ defmodule AshScylla.Repo do
       @otp_app unquote(otp_app)
       @behaviour AshScylla.Repo
 
+      unquote(connection_api())
+      unquote(keyspace_api())
+      unquote(config_api())
+    end
+  end
+
+  # Connection handle and CQL execution wrappers.
+  defp connection_api do
+    quote location: :keep do
       @doc false
       @impl AshScylla.Repo
       def child_spec(opts) do
@@ -127,7 +137,12 @@ defmodule AshScylla.Repo do
       def prepare!(cql, opts \\ []) do
         AshScylla.Connection.prepare!(__MODULE__, cql, opts)
       end
+    end
+  end
 
+  # Keyspace creation and teardown.
+  defp keyspace_api do
+    quote location: :keep do
       @doc "Creates the keyspace if it doesn't exist."
       @impl AshScylla.Repo
       @spec create_keyspace(String.t() | nil, keyword()) :: {:ok, term()} | {:error, term()}
@@ -169,24 +184,24 @@ defmodule AshScylla.Repo do
             "{'class': 'SimpleStrategy', 'replication_factor': #{factor}}"
 
           :network_topology ->
-            topologies = Keyword.get(opts, :topologies, [])
+            "{'class': 'NetworkTopologyStrategy', #{topology_clause(opts)}}"
+        end
+      end
 
-            topology_str =
-              if topologies == [] do
-                # Default to a single datacenter with replication factor 1
-                # when no topologies are configured. This is required for
-                # ScyllaDB 6.x+ which uses tablet replication by default
-                # and does not support SimpleStrategy.
-                factor = Keyword.get(opts, :replication_factor, 1)
-                "'replication_factor': #{factor}"
-              else
-                Enum.map_join(topologies, ", ", fn {dc, count} ->
-                  dc_str = to_string(dc) |> AshScylla.Identifier.sanitize!()
-                  "'#{dc_str}': #{count}"
-                end)
-              end
+      # Default to a single datacenter with replication factor 1 when no
+      # topologies are configured. This is required for ScyllaDB 6.x+ which
+      # uses tablet replication by default and does not support SimpleStrategy.
+      defp topology_clause(opts) do
+        topologies = Keyword.get(opts, :topologies, [])
 
-            "{'class': 'NetworkTopologyStrategy', #{topology_str}}"
+        if topologies == [] do
+          factor = Keyword.get(opts, :replication_factor, 1)
+          "'replication_factor': #{factor}"
+        else
+          Enum.map_join(topologies, ", ", fn {dc, count} ->
+            dc_str = to_string(dc) |> AshScylla.Identifier.sanitize!()
+            "'#{dc_str}': #{count}"
+          end)
         end
       end
 
@@ -205,7 +220,12 @@ defmodule AshScylla.Repo do
         AshScylla.Identifier.validate_keyspace!(keyspace)
         :ok
       end
+    end
+  end
 
+  # Feature flags and application config lookup.
+  defp config_api do
+    quote location: :keep do
       @doc "Returns whether LWT operations are disabled for this repo."
       @impl AshScylla.Repo
       @spec disable_lwt?() :: boolean()
@@ -228,6 +248,14 @@ defmodule AshScylla.Repo do
       def installed_extensions do
         config = __MODULE__.config()
         Keyword.get(config, :installed_extensions, [])
+      end
+
+      @doc "Returns whether the search engine schema is managed for this repo."
+      @impl AshScylla.Repo
+      @spec search_enabled?() :: boolean()
+      def search_enabled? do
+        config = __MODULE__.config()
+        Keyword.get(config, :search_enabled, false) == true
       end
 
       @doc "Returns the full repo config."
@@ -260,6 +288,7 @@ defmodule AshScylla.Repo do
   @callback disable_lwt?() :: boolean()
   @callback disable_atomic_actions?() :: boolean()
   @callback installed_extensions() :: [atom()]
+  @callback search_enabled?() :: boolean()
 
   @doc "Converts repo config to Xandra connection options."
   @spec config_to_conn_opts(module()) :: keyword()

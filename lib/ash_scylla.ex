@@ -13,6 +13,8 @@
 # limitations under the License.
 
 defmodule AshScylla do
+  alias AshScylla.DataLayer.Dsl
+
   @moduledoc """
   AshScylla is a data layer for Ash Framework that uses ScyllaDB (via Xandra).
 
@@ -313,7 +315,7 @@ defmodule AshScylla do
 
   @spec resource_keyspace(module(), String.t() | nil) :: {:ok, String.t()} | {:error, term()}
   defp resource_keyspace(resource, repo_keyspace) do
-    case AshScylla.DataLayer.Dsl.keyspace(resource) || repo_keyspace do
+    case Dsl.keyspace(resource) || repo_keyspace do
       nil -> {:error, {:missing_keyspace, resource}}
       keyspace -> validate_keyspace(keyspace)
     end

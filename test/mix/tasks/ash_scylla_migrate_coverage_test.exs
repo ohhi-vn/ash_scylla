@@ -11,6 +11,8 @@ defmodule Mix.Tasks.AshScylla.MigrateCoverageTest do
 
   use ExUnit.Case, async: false
 
+  alias Mix.Tasks.AshScylla.Migrate
+
   import ExUnit.CaptureIO
 
   defmodule QbmMigrateRepo do
@@ -310,7 +312,7 @@ defmodule Mix.Tasks.AshScylla.MigrateCoverageTest do
           capture_io(:stderr, fn ->
             result =
               try do
-                {:ok, Mix.Tasks.AshScylla.Migrate.run(args)}
+                {:ok, Migrate.run(args)}
               rescue
                 e in Mix.Error -> {:error, Exception.message(e)}
               end

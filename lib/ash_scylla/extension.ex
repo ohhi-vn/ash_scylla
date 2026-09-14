@@ -102,30 +102,45 @@ defmodule AshScylla.Extension do
           nil
       end
 
-    # Auto-create keyspace before running migrations if it doesn't exist.
-    # This ensures `mix ash.migrate` works out-of-the-box without requiring
-    # a separate `mix chat_service.release.create_keyspace` step.
+    ensure_keyspace(repo, create_keyspace?, dry_run?)
+    run_migration_files(dry_run?, repo)
+  end
+
+  # Auto-create keyspace before running migrations if it doesn't exist.
+  # This ensures `mix ash.migrate` works out-of-the-box without requiring
+  # a separate `mix chat_service.release.create_keyspace` step.
+  defp ensure_keyspace(repo, create_keyspace?, dry_run?) do
     if repo && create_keyspace? do
-      keyspace = repo.keyspace()
+      ensure_repo_keyspace(repo, dry_run?)
+    end
+  end
 
-      if keyspace do
-        if dry_run? do
-          Mix.shell().info("  [DRY RUN] Would create keyspace #{keyspace}")
-        else
-          Mix.shell().info("  Ensuring keyspace #{keyspace} exists...")
+  defp ensure_repo_keyspace(repo, dry_run?) do
+    keyspace = repo.keyspace()
 
-          case AshScylla.create_keyspace(repo, []) do
-            :ok ->
-              Mix.shell().info("  Keyspace #{keyspace} ready.")
+    if keyspace do
+      create_keyspace_step(repo, keyspace, dry_run?)
+    end
+  end
 
-            {:error, reason} ->
-              Mix.shell().error("  Failed to create keyspace: #{inspect(reason)}")
-          end
-        end
+  defp create_keyspace_step(repo, keyspace, dry_run?) do
+    if dry_run? do
+      Mix.shell().info("  [DRY RUN] Would create keyspace #{keyspace}")
+    else
+      Mix.shell().info("  Ensuring keyspace #{keyspace} exists...")
+
+      case AshScylla.create_keyspace(repo, []) do
+        :ok ->
+          Mix.shell().info("  Keyspace #{keyspace} ready.")
+
+        {:error, reason} ->
+          Mix.shell().error("  Failed to create keyspace: #{inspect(reason)}")
       end
     end
+  end
 
-    # Run migration files from priv/repo/migrations
+  # Run migration files from priv/repo/migrations
+  defp run_migration_files(dry_run?, repo) do
     migrations_path = migrations_path()
 
     migration_files =
@@ -140,38 +155,45 @@ defmodule AshScylla.Extension do
       Mix.shell().info("Running #{length(migration_files)} migration file(s)...")
 
       Enum.each(migration_files, fn file ->
-        statements = load_migration_statements(file)
-
-        if statements != [] do
-          if dry_run? do
-            Mix.shell().info(
-              "  [DRY RUN] #{Path.basename(file)}: #{length(statements)} statement(s)"
-            )
-          else
-            Logger.info("Executing migration #{Path.basename(file)}...")
-
-            if repo do
-              nodes = repo.nodes()
-
-              case AshScylla.Migrator.run(nodes, statements, keyspace: repo.keyspace()) do
-                {:ok, _results} ->
-                  Mix.shell().info(
-                    "  Executed #{Path.basename(file)}: #{length(statements)} statement(s)"
-                  )
-
-                {:error, {index, reason}} ->
-                  Mix.shell().error(
-                    "  FAILED #{Path.basename(file)} at statement #{index}: #{inspect(reason)}"
-                  )
-              end
-            else
-              Mix.shell().error(
-                "  Cannot run migration #{Path.basename(file)}: no repo configured"
-              )
-            end
-          end
-        end
+        run_migration_file(file, dry_run?, repo)
       end)
+    end
+  end
+
+  defp run_migration_file(file, dry_run?, repo) do
+    statements = load_migration_statements(file)
+
+    cond do
+      statements == [] ->
+        :ok
+
+      dry_run? ->
+        Mix.shell().info("  [DRY RUN] #{Path.basename(file)}: #{length(statements)} statement(s)")
+
+      true ->
+        execute_migration_file(file, statements, repo)
+    end
+  end
+
+  defp execute_migration_file(file, statements, repo) do
+    Logger.info("Executing migration #{Path.basename(file)}...")
+
+    if repo do
+      nodes = repo.nodes()
+
+      case AshScylla.Migrator.run(nodes, statements, keyspace: repo.keyspace()) do
+        {:ok, _results} ->
+          Mix.shell().info(
+            "  Executed #{Path.basename(file)}: #{length(statements)} statement(s)"
+          )
+
+        {:error, {index, reason}} ->
+          Mix.shell().error(
+            "  FAILED #{Path.basename(file)} at statement #{index}: #{inspect(reason)}"
+          )
+      end
+    else
+      Mix.shell().error("  Cannot run migration #{Path.basename(file)}: no repo configured")
     end
   end
 

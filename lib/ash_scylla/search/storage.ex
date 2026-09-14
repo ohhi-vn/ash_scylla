@@ -9,6 +9,10 @@ defmodule AshScylla.Search.Storage do
       the term's total frequency within the document (summed across fields)
     * `search_post_fields` — per-field term/frequency maps used to compute
       diff-based updates
+    * `search_doc_stats` — document statistics maintained at index time: total
+      indexed documents, per-term document frequencies, and per-document
+      lengths (used by rarest-first candidate intersection and TF-IDF/BM25
+      ranking)
 
   Postings are stored at **document level**: one row per `(term, post_id)`.
   Queries fetch F× fewer rows than per-field layouts (F = number of fields),
@@ -20,8 +24,17 @@ defmodule AshScylla.Search.Storage do
       AshScylla.Search.Storage.drop_tables(MyApp.Repo, "my_keyspace")
   """
 
+  alias AshScylla.DataLayer.Types
   alias AshScylla.Identifier
   alias Xandra
+
+  # Returns `"keyspace".` (quoted) or "" when the keyspace is nil, so DDL can
+  # be emitted either keyspace-qualified (runtime) or unqualified (migration
+  # files, which rely on the migrator session's keyspace).
+  defp qualified(keyspace) when is_binary(keyspace),
+    do: "#{Identifier.quote_name(keyspace)}."
+
+  defp qualified(nil), do: ""
 
   @doc """
   Returns the CQL statement to create the `search_post_terms` table.
@@ -32,13 +45,12 @@ defmodule AshScylla.Search.Storage do
   Partition key: `(term, shard)` to avoid hotspot partitions for common terms.
   Clustering key: `post_id`.
   """
-  @spec create_post_terms_cql(String.t()) :: String.t()
+  @spec create_post_terms_cql(String.t() | nil) :: String.t()
   def create_post_terms_cql(keyspace) do
-    ks = Identifier.quote_name(keyspace)
     table = Identifier.quote_name("search_post_terms")
 
     """
-    CREATE TABLE IF NOT EXISTS #{ks}.#{table} (
+    CREATE TABLE IF NOT EXISTS #{qualified(keyspace)}#{table} (
       term text,
       shard smallint,
       post_id uuid,
@@ -54,17 +66,41 @@ defmodule AshScylla.Search.Storage do
   Stores the analyzed terms with their frequencies for each post field. Used
   during updates to diff old vs new content and recompute document-level totals.
   """
-  @spec create_post_fields_cql(String.t()) :: String.t()
+  @spec create_post_fields_cql(String.t() | nil) :: String.t()
   def create_post_fields_cql(keyspace) do
-    ks = Identifier.quote_name(keyspace)
     table = Identifier.quote_name("search_post_fields")
 
     """
-    CREATE TABLE IF NOT EXISTS #{ks}.#{table} (
+    CREATE TABLE IF NOT EXISTS #{qualified(keyspace)}#{table} (
       post_id uuid,
       field text,
       terms map<text, smallint>,
       PRIMARY KEY (post_id, field)
+    )
+    """
+  end
+
+  @doc """
+  Returns the CQL statement to create the `search_doc_stats` table.
+
+  Holds counter-only rows under three scopes:
+    * `("global", "total_docs")` — total number of indexed documents
+    * `("term", term)` — the term's document frequency
+    * `("doc", post_id)` — the document's length (total term frequency)
+
+  All values are counters so the indexer can apply increments and decrements
+  atomically without read-before-write.
+  """
+  @spec create_doc_stats_cql(String.t() | nil) :: String.t()
+  def create_doc_stats_cql(keyspace) do
+    table = Identifier.quote_name("search_doc_stats")
+
+    """
+    CREATE TABLE IF NOT EXISTS #{qualified(keyspace)}#{table} (
+      scope text,
+      key text,
+      count counter,
+      PRIMARY KEY (scope, key)
     )
     """
   end
@@ -78,7 +114,8 @@ defmodule AshScylla.Search.Storage do
   def create_tables(repo, keyspace) do
     statements = [
       create_post_terms_cql(keyspace),
-      create_post_fields_cql(keyspace)
+      create_post_fields_cql(keyspace),
+      create_doc_stats_cql(keyspace)
     ]
 
     Enum.reduce_while(statements, :ok, fn cql, :ok ->
@@ -100,7 +137,8 @@ defmodule AshScylla.Search.Storage do
 
     statements = [
       "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_post_terms")}",
-      "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_post_fields")}"
+      "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_post_fields")}",
+      "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_doc_stats")}"
     ]
 
     Enum.reduce_while(statements, :ok, fn cql, :ok ->
@@ -109,6 +147,75 @@ defmodule AshScylla.Search.Storage do
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
+  end
+
+  @doc """
+  Fetches document statistics from `search_doc_stats`.
+
+  All lookups run as point queries on `(scope, key)` partitions, executed
+  concurrently (bounded by `@stats_concurrency`). Missing rows are simply
+  absent from the result — statistics degrade gracefully to no knowledge.
+
+  ## Functions
+
+    * `fetch_doc_freqs/4` — `%{term => df}` for each analyzed term
+    * `fetch_total_docs/3` — total number of indexed documents
+    * `fetch_doc_lengths/4` — `%{post_id => length}` for each post
+  """
+
+  @spec fetch_doc_freqs(module(), String.t(), [String.t()]) ::
+          {:ok, %{String.t() => pos_integer()}} | {:error, term()}
+  def fetch_doc_freqs(repo, keyspace, terms) when is_list(terms) do
+    fetch_counters(repo, keyspace, "term", terms)
+  end
+
+  @spec fetch_total_docs(module(), String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def fetch_total_docs(repo, keyspace) do
+    with {:ok, counters} <- fetch_counters(repo, keyspace, "global", ["total_docs"]) do
+      {:ok, Map.get(counters, "total_docs", 0)}
+    end
+  end
+
+  @spec fetch_doc_lengths(module(), String.t(), [String.t()]) ::
+          {:ok, %{String.t() => non_neg_integer()}} | {:error, term()}
+  def fetch_doc_lengths(repo, keyspace, post_ids) when is_list(post_ids) do
+    fetch_counters(repo, keyspace, "doc", post_ids)
+  end
+
+  @counter_chunk_size 500
+
+  # Point lookups batched via chunked `key IN (...)` on the fixed `scope`
+  # partition prefix, so N keys cost ~N/500 round trips instead of N.
+  defp fetch_counters(repo, keyspace, scope, keys) do
+    ks = Identifier.quote_name(keyspace)
+    table = Identifier.quote_name("search_doc_stats")
+
+    results =
+      keys
+      |> Enum.chunk_every(@counter_chunk_size)
+      |> Enum.map(fn chunk ->
+        placeholders = Enum.map_join(chunk, ", ", fn _ -> "?" end)
+
+        cql =
+          "SELECT key, count FROM #{ks}.#{table} " <>
+            "WHERE scope = ? AND key IN (#{placeholders})"
+
+        case repo.query_all(cql, [scope | chunk], []) do
+          {:ok, %{rows: rows}} -> {:ok, rows}
+          {:error, reason} -> {:error, reason}
+        end
+      end)
+
+    case Enum.find(results, &match?({:error, _}, &1)) do
+      nil ->
+        {:ok,
+         results
+         |> Enum.flat_map(fn {:ok, rows} -> rows end)
+         |> Map.new(fn [key, count] -> {key, count} end)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   @doc """
@@ -153,7 +260,7 @@ defmodule AshScylla.Search.Storage do
   # Xandra binds uuid params as 16-byte binaries; uuid strings must be
   # converted the same way the data layer does for resource queries.
   defp uuid_param(uuid) do
-    case AshScylla.DataLayer.Types.uuid_string_to_binary(uuid) do
+    case Types.uuid_string_to_binary(uuid) do
       {:ok, binary} -> binary
       :error -> uuid
     end

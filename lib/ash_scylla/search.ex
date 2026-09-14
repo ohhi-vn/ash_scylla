@@ -154,6 +154,10 @@ defmodule AshScylla.Search do
     * `:page` — page number, starting at 1 (default: `1`)
     * `:page_size` — results per page (default: `20`)
     * `:num_shards` — shard count used at indexing time (default: `16`)
+    * `:fetch_strategy` — posting fetch execution: `:multi_partition` (one
+      `shard IN (...)` query per term, default) or `:fan_out` (one
+      single-partition point query per shard, pages draining concurrently —
+      better latency for hot terms). Both return identical results.
     * `:analyzer_opts` — options passed to the analyzer (e.g. `:stem`)
 
   ## Examples
@@ -195,7 +199,7 @@ defmodule AshScylla.Search do
          {:ok, results} <-
            Planner.plan(repo, keyspace, ast, num_shards: num_shards, analyzer_opts: analyzer_opts) do
       post_scores = Map.to_list(results)
-      stats = resolve_ranking_stats(results, opts)
+      stats = resolve_ranking_stats(repo, keyspace, results, opts)
 
       ranked =
         Ranking.rank(post_scores,
@@ -203,7 +207,7 @@ defmodule AshScylla.Search do
           total_docs: stats.total_docs,
           doc_freqs: stats.doc_freqs,
           avg_doc_length: stats.avg_doc_length,
-          doc_lengths: Keyword.get(opts, :doc_lengths, %{})
+          doc_lengths: stats.doc_lengths
         )
 
       entries =
@@ -214,12 +218,32 @@ defmodule AshScylla.Search do
     end
   end
 
-  # Derives corpus statistics from the matched result set for anything the
-  # caller did not supply. Derived document frequency counts only matched
-  # documents, so relative term weights stay sensible but absolute IDF values
-  # are approximations.
-  defp resolve_ranking_stats(results, opts) do
+  # Derives corpus statistics for anything the caller did not supply.
+  #
+  # Precedence (most accurate first):
+  #   1. caller-supplied options (`:doc_freqs`, `:total_docs`,
+  #      `:avg_doc_length`, `:doc_lengths`)
+  #   2. stored statistics (`search_doc_stats`, maintained at index time)
+  #   3. values derived from the matched result set (approximation)
+  #
+  # Stored document frequencies count the full corpus, so they improve
+  # ranking accuracy over match-set derivation; the derived values remain
+  # as the last fallback for terms with no stored statistics.
+  defp resolve_ranking_stats(repo, keyspace, results, opts) do
     user_dfs = Keyword.get(opts, :doc_freqs, %{})
+    user_total_docs = Keyword.get(opts, :total_docs)
+    user_avg_doc_length = Keyword.get(opts, :avg_doc_length)
+    user_doc_lengths = Keyword.get(opts, :doc_lengths, %{})
+
+    matched_terms =
+      results
+      |> Enum.flat_map(fn {_post_id, term_scores} -> term_scores |> Enum.map(&elem(&1, 0)) end)
+      |> Enum.uniq()
+
+    matched_ids = Enum.map(results, fn {post_id, _} -> post_id end)
+
+    {stored_dfs, stored_total, stored_lengths} =
+      stored_stats(repo, keyspace, matched_terms, matched_ids)
 
     derived_dfs =
       results
@@ -234,13 +258,39 @@ defmodule AshScylla.Search do
         {term, df}
       end)
 
-    doc_freqs = Map.merge(derived_dfs, user_dfs)
-    total_docs = Keyword.get(opts, :total_docs, max(map_size(results), 1))
+    doc_freqs = Map.merge(derived_dfs, Map.merge(stored_dfs, user_dfs))
+
+    total_docs = user_total_docs || stored_total || max(map_size(results), 1)
 
     avg_doc_length =
-      Keyword.get(opts, :avg_doc_length, default_avg_doc_length(results))
+      user_avg_doc_length || default_avg_doc_length(results)
 
-    %{total_docs: total_docs, doc_freqs: doc_freqs, avg_doc_length: avg_doc_length}
+    doc_lengths = Map.merge(stored_lengths, user_doc_lengths)
+
+    %{
+      total_docs: total_docs,
+      doc_freqs: doc_freqs,
+      avg_doc_length: avg_doc_length,
+      doc_lengths: doc_lengths
+    }
+  end
+
+  # Stored corpus statistics, when the repo can serve them. All fields
+  # degrade to nil/empty without affecting correctness.
+  defp stored_stats(repo, keyspace, matched_terms, matched_ids) do
+    if function_exported?(repo, :query_all, 3) do
+      with {:ok, dfs} <- Storage.fetch_doc_freqs(repo, keyspace, matched_terms),
+           {:ok, total} <- Storage.fetch_total_docs(repo, keyspace),
+           {:ok, lengths} <- Storage.fetch_doc_lengths(repo, keyspace, matched_ids) do
+        {dfs, total, lengths}
+      else
+        _ -> {%{}, nil, %{}}
+      end
+    else
+      {%{}, nil, %{}}
+    end
+  rescue
+    _ -> {%{}, nil, %{}}
   end
 
   defp default_avg_doc_length(results) do

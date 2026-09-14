@@ -824,11 +824,9 @@ defmodule AshScylla.Search.IntegrationTest do
   end
 
   defp format_map(terms) do
-    terms
-    |> Enum.map(fn t ->
+    Enum.map_join(terms, ", ", fn t ->
       escaped = String.replace(t, "'", "''")
       "'#{escaped}': 1"
     end)
-    |> Enum.join(", ")
   end
 end

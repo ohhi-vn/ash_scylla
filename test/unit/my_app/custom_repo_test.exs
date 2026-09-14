@@ -56,6 +56,34 @@ defmodule MyApp.CustomRepoTest do
       assert MyApp.CustomRepo.installed_extensions() == [:lwt]
     end
 
+    test "search_enabled?/0 defaults to false when the key is absent" do
+      refute MyApp.CustomRepo.search_enabled?()
+    end
+
+    test "search_enabled?/0 returns true when configured" do
+      Application.put_env(
+        :ash_scylla,
+        MyApp.CustomRepo,
+        Keyword.put(@config, :search_enabled, true)
+      )
+
+      assert MyApp.CustomRepo.search_enabled?()
+    after
+      Application.put_env(:ash_scylla, MyApp.CustomRepo, @config)
+    end
+
+    test "search_enabled?/0 returns false for truthy non-true values" do
+      Application.put_env(
+        :ash_scylla,
+        MyApp.CustomRepo,
+        Keyword.put(@config, :search_enabled, "yes")
+      )
+
+      refute MyApp.CustomRepo.search_enabled?()
+    after
+      Application.put_env(:ash_scylla, MyApp.CustomRepo, @config)
+    end
+
     test "connection/0 returns nil when no connection is started" do
       assert MyApp.CustomRepo.connection() == nil
     end

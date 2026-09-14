@@ -21,6 +21,7 @@ defmodule AshScylla.DataLayer.SchemaUtils do
   `AshScylla.DataLayer.MaterializedView`, and `AshScylla.ResourceGenerator`.
   """
 
+  alias Ash.Resource.Info
   alias AshScylla.DataLayer.Dsl
   alias AshScylla.Identifier
 
@@ -83,7 +84,7 @@ defmodule AshScylla.DataLayer.SchemaUtils do
   def unindexable_columns(resource) do
     pk_attrs =
       resource
-      |> Ash.Resource.Info.attributes()
+      |> Info.attributes()
       |> Enum.filter(& &1.primary_key?)
 
     case pk_attrs do
@@ -118,7 +119,7 @@ defmodule AshScylla.DataLayer.SchemaUtils do
     segments = Module.split(resource)
 
     name =
-      if Ash.Resource.Info.domain(resource) do
+      if Info.domain(resource) do
         segments
         |> Enum.take(-2)
         |> Enum.map_join("_", &Macro.underscore/1)

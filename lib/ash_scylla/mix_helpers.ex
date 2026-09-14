@@ -1,4 +1,6 @@
 defmodule AshScylla.MixHelpers do
+  alias AshScylla.DataLayer.Dsl
+
   @moduledoc """
   Shared helper functions for AshScylla Mix tasks.
 
@@ -160,7 +162,7 @@ defmodule AshScylla.MixHelpers do
 
     repos =
       resources
-      |> Enum.map(&AshScylla.DataLayer.Dsl.repo/1)
+      |> Enum.map(&Dsl.repo/1)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 

@@ -46,6 +46,7 @@ defmodule AshScylla.DataLayer.QueryOptimizer do
 
   require Logger
 
+  alias Ash.Resource.Info
   alias AshScylla.Identifier
   alias AshScylla.Query
 
@@ -494,7 +495,7 @@ defmodule AshScylla.DataLayer.QueryOptimizer do
       if function_exported?(resource, :__ash_scylla__, 1) do
         # Try to get primary key from resource attributes
         resource
-        |> then(&Ash.Resource.Info.attributes/1)
+        |> then(&Info.attributes/1)
         |> Enum.filter(& &1.primary_key?)
         |> Enum.map(& &1.name)
       else

@@ -240,52 +240,67 @@ defmodule AshScylla.DataLayer.FilterValidator do
     relationships = get_relationship_map(resource)
 
     Enum.each(filters, fn filter ->
-      path = Map.get(filter, :path) || extract_filter_path(filter)
-
-      case path do
-        [rel_name | rest] when is_atom(rest) or is_list(rest) ->
-          rel_def = Map.get(relationships, rel_name)
-
-          if rel_def == nil do
-            rel_names = Enum.map_join(Map.keys(relationships), ", ", &"#{&1}")
-
-            raise AshScylla.Error,
-              message:
-                "Filter references relationship `:#{rel_name}` which is not defined on `#{inspect(resource)}`. " <>
-                  "Available relationships are: [#{rel_names}]. " <>
-                  "Add the relationship to your resource's relationships block."
-          end
-
-          # Validate the rest of the path against the target resource
-          target = rel_def[:target] || rel_def["target"]
-
-          if target != nil and rest != [] and Code.ensure_loaded?(target) do
-            target_pk = get_primary_key_columns(target)
-            target_idx = get_indexed_columns(target)
-            target_allowed = MapSet.new(target_pk ++ target_idx)
-
-            case rest do
-              [col] when is_atom(col) ->
-                unless MapSet.member?(target_allowed, col) do
-                  raise AshScylla.Error,
-                    message:
-                      "Relationship filter `:#{rel_name}.:#{col}` references a column that is not " <>
-                        "queryable on the target resource `#{inspect(target)}`. " <>
-                        "The column must be part of the primary key or have a secondary index."
-                end
-
-              _ ->
-                :ok
-            end
-          end
-
-        _ ->
-          :ok
-      end
+      validate_relationship_filter(resource, relationships, filter)
     end)
 
     :ok
   end
+
+  defp validate_relationship_filter(resource, relationships, filter) do
+    path = Map.get(filter, :path) || extract_filter_path(filter)
+
+    case path do
+      [rel_name | rest] when is_atom(rest) or is_list(rest) ->
+        rel_def = Map.get(relationships, rel_name)
+        assert_relationship_defined!(resource, relationships, rel_name, rel_def)
+        validate_target_columns(rel_name, rel_def, rest)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp assert_relationship_defined!(resource, relationships, rel_name, rel_def) do
+    if rel_def == nil do
+      rel_names = Enum.map_join(Map.keys(relationships), ", ", &"#{&1}")
+
+      raise AshScylla.Error,
+        message:
+          "Filter references relationship `:#{rel_name}` which is not defined on `#{inspect(resource)}`. " <>
+            "Available relationships are: [#{rel_names}]. " <>
+            "Add the relationship to your resource's relationships block."
+    end
+  end
+
+  # Validate the rest of the path against the target resource
+  defp validate_target_columns(rel_name, rel_def, rest) do
+    target = rel_def[:target] || rel_def["target"]
+
+    if target != nil and rest != [] and Code.ensure_loaded?(target) do
+      target_allowed =
+        target
+        |> queryable_target_columns()
+        |> MapSet.new()
+
+      validate_queryable_column(rel_name, rest, target, target_allowed)
+    end
+  end
+
+  defp queryable_target_columns(target) do
+    get_primary_key_columns(target) ++ get_indexed_columns(target)
+  end
+
+  defp validate_queryable_column(rel_name, [col], target, target_allowed) when is_atom(col) do
+    unless MapSet.member?(target_allowed, col) do
+      raise AshScylla.Error,
+        message:
+          "Relationship filter `:#{rel_name}.:#{col}` references a column that is not " <>
+            "queryable on the target resource `#{inspect(target)}`. " <>
+            "The column must be part of the primary key or have a secondary index."
+    end
+  end
+
+  defp validate_queryable_column(_rel_name, _rest, _target, _target_allowed), do: :ok
 
   @doc """
   Validates EXISTS filter expressions.

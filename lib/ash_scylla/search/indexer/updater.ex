@@ -15,6 +15,7 @@ defmodule AshScylla.Search.Indexer.Updater do
   fields (removing it from one field only lowers the total).
   """
 
+  alias AshScylla.DataLayer.Types
   alias AshScylla.Identifier
   alias AshScylla.Search.Indexer.Builder
   alias AshScylla.Search.Indexer.Deleter
@@ -97,7 +98,7 @@ defmodule AshScylla.Search.Indexer.Updater do
   # Xandra binds uuid params as 16-byte binaries; uuid strings must be
   # converted the same way the data layer does for resource queries.
   defp uuid_param(uuid) do
-    case AshScylla.DataLayer.Types.uuid_string_to_binary(uuid) do
+    case Types.uuid_string_to_binary(uuid) do
       {:ok, binary} -> binary
       :error -> uuid
     end

@@ -142,6 +142,7 @@ defmodule AshScylla.DataLayer do
 
   require Logger
 
+  alias Ash.Actions.Helpers.Bulk
   alias Ash.Error.Changes.StaleRecord
   alias Ash.Resource.Info
   alias Ash.Type.UUID
@@ -1475,7 +1476,7 @@ defmodule AshScylla.DataLayer do
       # and the create fails with BadMapError whenever records are requested
       # (`return_records?: true`, or `notify?: true` — notifiers read the
       # record). Mirrors `Ash.DataLayer.Ets.bulk_create/3`.
-      |> Ash.Actions.Helpers.Bulk.put_metadata(changeset)
+      |> Bulk.put_metadata(changeset)
     end)
   end
 

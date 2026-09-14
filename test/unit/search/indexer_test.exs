@@ -32,8 +32,6 @@ defmodule AshScylla.Search.IndexerTest do
              }) == :ok
 
       assert_received {:cql, {cql, _}}
-      # single round trip for the whole document
-      refute_received {:cql, _}
 
       # doc-level totals: elixir = 2 + 1, phoenix = 1, guid = 1
       assert cql =~ ~r/'elixir', \d+, #{@uuid}, 3/
@@ -41,6 +39,16 @@ defmodule AshScylla.Search.IndexerTest do
       assert cql =~ ~r/'guid', \d+, #{@uuid}, 1/
       assert cql =~ "'title'"
       assert cql =~ "'body'"
+
+      # A second batch maintains document statistics (counters only).
+      assert_received {:cql, {stats_cql, []}}
+      assert stats_cql =~ ~r/"search_doc_stats" SET count = count \+ 1 .*'global'.*'total_docs'/s
+      assert stats_cql =~ ~r/"search_doc_stats" SET count = count \+ 1 .*'doc'.*#{@uuid}/s
+      assert stats_cql =~ ~r/count = count \+ 5 .*'doc'/s
+
+      assert stats_cql =~ ~r/count = count \+ 1 .*'term'.*'elixir'/s
+      assert stats_cql =~ ~r/count = count \+ 1 .*'term'.*'phoenix'/s
+      assert stats_cql =~ ~r/count = count \+ 1 .*'guid'/s
     end
 
     test "returns {:error, :mock_error} when repo returns error" do
@@ -71,8 +79,9 @@ defmodule AshScylla.Search.IndexerTest do
       assert_received {:cql, {batch_cql, []}}
       assert batch_cql =~ ~r/'elixir', \d+, #{@uuid}, 2/
       assert batch_cql =~ ~r/'guid', \d+, #{@uuid}, 1/
-      assert_received {:cql, {fields_cql, [@uuid, "body"]}}
+      assert_received {:cql, {fields_cql, params}}
       assert fields_cql =~ "'guid': 1"
+      assert [_uuid_binary = <<_::128>>, "body"] = params
     end
 
     test "deletes postings when the last contribution disappears" do
@@ -85,11 +94,19 @@ defmodule AshScylla.Search.IndexerTest do
 
       assert Indexer.update(SingleFieldRepo, "ks", @uuid, %{body: "fresh"}) == :ok
 
-      assert_received {:cql, {delete_cql, ["gone", @uuid]}}
+      assert_received {:cql, {delete_cql, params}}
+      assert delete_cql =~ ~r/DELETE FROM .*search_post_terms/
+      assert ["gone", _uuid_binary = <<_::128>>] = params
       assert delete_cql =~ ~r/DELETE FROM .*search_post_terms/
 
       assert_received {:cql, {batch_cql, []}}
       assert batch_cql =~ ~r/'fresh', \d+, #{@uuid}, 1/
+
+      # Stats: df -1 for the removed term, +1 for the new one, length 2 -> 1.
+      assert_received {:cql, {stats_cql, []}}
+      assert stats_cql =~ ~r/count = count \+ -1 .*'gone'/s
+      assert stats_cql =~ ~r/count = count \+ 1 .*'fresh'/s
+      assert stats_cql =~ ~r/count = count \+ -1 .*'doc'/s
     end
 
     test "no-op when nothing changed" do

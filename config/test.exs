@@ -2,6 +2,9 @@ import Config
 
 config :logger, level: :warning
 
+# Required by Ash >= 3.33 for string length constraints.
+config :ash, default_string_length_count: :codepoints
+
 # Test configuration for AshScylla
 config :ash_scylla, ash_domains: [AshScylla.TestDomain, AshScylla.SecondTestDomain]
 

@@ -32,3 +32,4 @@ benchmarks/results
 priv/*
 
 ._*
+.opencode

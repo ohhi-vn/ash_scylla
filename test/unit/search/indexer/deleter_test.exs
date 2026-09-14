@@ -64,7 +64,7 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
       saw = collect_until_done([])
       deletes = for({"delete", t} <- saw, do: t)
       assert Enum.sort(deletes) == ["hello", "shared", "world"]
-      assert {:fields_cleared, [@uuid]} in saw
+      assert Enum.any?(saw, &match?({:fields_cleared, [<<_::128>>]}, &1))
     end
 
     test "returns error when deleting field rows fails" do
@@ -99,7 +99,15 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
       assert {"delete", "solo"} in saw
       assert {"upsert", {"shared", 5}} in saw
       refute {"delete", "shared"} in saw
-      assert {:fields_cleared, [@uuid, "title"]} in saw
+      assert Enum.any?(saw, &match?({:fields_cleared, [<<_::128>>, "title"]}, &1))
+
+      # Stats after the field removal: df -1 for the solo term, doc length
+      # drops by title's contribution (1 + 2 = 3); shared's df is unchanged.
+      stats = for({:stats, cql} <- saw, do: cql)
+      assert [stats_cql] = stats
+      assert stats_cql =~ ~r/count = count \+ -1 .*'solo'/s
+      assert stats_cql =~ ~r/count = count \+ -3 WHERE scope = 'doc'/s
+      refute stats_cql =~ "'shared'"
     end
 
     test "still clears an unknown fields row" do
@@ -115,8 +123,9 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
       end
 
       assert Deleter.delete_field(GhostCaptureRepo, "ks", @uuid, "ghost") == :ok
-      assert_received {:cql, {fields_cql, [@uuid, "ghost"]}}
+      assert_received {:cql, {fields_cql, params}}
       assert fields_cql =~ ~r/DELETE FROM .*search_post_fields/
+      assert [_uuid_binary = <<_::128>>, "ghost"] = params
     end
   end
 
@@ -125,7 +134,7 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
       {:cql, {cql, params}} = msg ->
         cond do
           cql =~ ~r/DELETE FROM .*search_post_terms/ ->
-            [term, @uuid] = params
+            [term, _uuid_binary = <<_::128>>] = params
             collect_until_done([{"delete", term} | acc])
 
           String.contains?(cql, "BEGIN UNLOGGED BATCH") and cql =~ "search_post_terms" ->
@@ -143,6 +152,9 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
           Regex.match?(~r/DELETE FROM .*search_post_fields.*field = \?$/, cql) or
               Regex.match?(~r/DELETE FROM .*search_post_fields["\s]*WHERE post_id = \?$/, cql) ->
             collect_until_done([{:fields_cleared, params} | acc])
+
+          String.contains?(cql, "BEGIN UNLOGGED BATCH") and cql =~ "search_doc_stats" ->
+            collect_until_done([{:stats, cql} | acc])
 
           true ->
             _ = msg

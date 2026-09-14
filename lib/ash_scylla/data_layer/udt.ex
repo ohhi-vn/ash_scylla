@@ -13,6 +13,9 @@
 # limitations under the License.
 
 defmodule AshScylla.DataLayer.Udt do
+  alias Ash.Resource.Info
+  alias AshScylla.DataLayer.SchemaUtils
+
   @moduledoc """
   User Defined Type (UDT) runtime support for ScyllaDB.
 
@@ -170,7 +173,7 @@ defmodule AshScylla.DataLayer.Udt do
   end
 
   def type_exists_cql(type_name) when is_binary(type_name) do
-    sanitized = AshScylla.DataLayer.SchemaUtils.sanitize_type_name(type_name)
+    sanitized = SchemaUtils.sanitize_type_name(type_name)
     "SELECT type_name FROM system_schema.types WHERE type_name = '#{sanitized}'"
   end
 
@@ -209,7 +212,7 @@ defmodule AshScylla.DataLayer.Udt do
   @spec resource_udts(module()) :: [udt_schema()]
   def resource_udts(resource) do
     resource
-    |> Ash.Resource.Info.attributes()
+    |> Info.attributes()
     |> Enum.filter(fn attr ->
       attr.type == :udt
     end)

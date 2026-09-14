@@ -108,6 +108,28 @@ end
 # mix ash_scylla.setup
 # mix ash_scylla.migrate
 
+### Full-Text Search Setup
+
+The search engine needs its own tables. Two options:
+
+1. **Managed lifecycle (recommended):** set `search_enabled: true` on the repo
+   config, run `mix ash.codegen` once, and the generated search migration
+   creates the tables via idempotent DDL. `mix ash.migrate` then executes it
+   like any other migration — no manual step.
+
+       config :my_app, MyApp.Repo,
+         nodes: ["127.0.0.1:9042"],
+         keyspace: "my_app_dev",
+         search_enabled: true
+
+2. **Manual setup:** `AshScylla.Search.create_tables(MyApp.Repo, "my_keyspace")`
+   (the generated DDL is `CREATE TABLE IF NOT EXISTS`, so both paths coexist).
+
+For user-facing latency-sensitive searches, pass `fetch_strategy: :fan_out`
+to `AshScylla.Search.search/4` to fan posting lookups out as concurrent
+per-shard point queries (results are identical to the default
+`:multi_partition` strategy).
+
 # 7. Use it
 {:ok, user} = Ash.create(MyApp.User, %{name: "John", email: "john@example.com"})
 users = MyApp.User |> Ash.read!()
@@ -160,6 +182,7 @@ For a complete step-by-step guide, see the **[Usage Guide](guides/USAGE_GUIDE.md
 | **Collection Types** | LIST, SET, MAP with CONTAINS filter support |
 | **Prepared Statement Caching** | ETS-based cache for high-throughput workloads |
 | **Full-Text Search** | Built-in inverted-index search engine (`AshScylla.Search`) with TF-IDF/BM25 ranking |
+| **Search Schema Lifecycle** | Opt in with `search_enabled: true` on repo config and the search tables ship with `mix ash.codegen` + `mix ash.migrate` |
 | **Structured Error Handling** | Categorized error types with retryability and actionable suggestions |
 | **Query Optimization** | Filter validation prevents ALLOW FILTERING anti-pattern, in-memory sort fallback |
 

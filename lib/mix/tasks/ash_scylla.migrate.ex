@@ -64,6 +64,8 @@ defmodule Mix.Tasks.AshScylla.Migrate do
 
   use Mix.Task
 
+  alias AshScylla.DataLayer.SchemaMigration
+
   @shortdoc "Runs AshScylla schema migrations"
 
   @impl Mix.Task
@@ -461,38 +463,49 @@ defmodule Mix.Tasks.AshScylla.Migrate do
     Mix.shell().info("  Migration: #{Path.basename(file)} (v#{version})...")
 
     case load_schema_module(file) do
-      {:ok, module} ->
-        statements =
-          module.change()
-          |> AshScylla.Schema.flatten()
+      {:ok, module} -> apply_schema_change(module, repo, dry_run, nodes)
+      {:error, reason} -> report_schema_failure(reason)
+    end
+  end
 
-        if statements == [] do
-          Mix.shell().info("    (no statements)")
-          :ok
-        else
-          if dry_run do
-            Enum.each(statements, &Mix.shell().info("    #{&1}"))
-            :ok
-          else
-            case AshScylla.Migrator.run(nodes, statements,
-                   keyspace: repo.keyspace(),
-                   connect_timeout: 10_000
-                 ) do
-              {:ok, _} ->
-                Mix.shell().info("    executed #{length(statements)} statement(s)")
-                :ok
+  defp apply_schema_change(module, repo, dry_run, nodes) do
+    statements = module.change() |> AshScylla.Schema.flatten()
 
-              {:error, reason} ->
-                Mix.shell().error("    FAILED: #{inspect(reason)}")
-                :error
-            end
-          end
-        end
+    if statements == [] do
+      Mix.shell().info("    (no statements)")
+      :ok
+    else
+      execute_schema_statements(statements, repo, dry_run, nodes)
+    end
+  end
+
+  defp execute_schema_statements(statements, repo, dry_run, nodes) do
+    if dry_run do
+      Enum.each(statements, &Mix.shell().info("    #{&1}"))
+      :ok
+    else
+      run_migrator(statements, repo, nodes)
+    end
+  end
+
+  defp run_migrator(statements, repo, nodes) do
+    case AshScylla.Migrator.run(nodes, statements,
+           keyspace: repo.keyspace(),
+           connect_timeout: 10_000
+         ) do
+      {:ok, _} ->
+        Mix.shell().info("    executed #{length(statements)} statement(s)")
+        :ok
 
       {:error, reason} ->
-        Mix.shell().error("    FAILED to load: #{inspect(reason)}")
+        Mix.shell().error("    FAILED: #{inspect(reason)}")
         :error
     end
+  end
+
+  defp report_schema_failure(reason) do
+    Mix.shell().error("    FAILED to load: #{inspect(reason)}")
+    :error
   end
 
   defp load_schema_module(file) do
@@ -577,7 +590,7 @@ defmodule Mix.Tasks.AshScylla.Migrate do
   defp migrate_resource(resource, repo, dry_run) do
     Mix.shell().info("Auto-migrating #{inspect(resource)}...")
 
-    case AshScylla.DataLayer.SchemaMigration.plan(resource, repo) do
+    case SchemaMigration.plan(resource, repo) do
       {:ok, []} ->
         Mix.shell().info("  #{inspect(resource)}: no changes needed")
         :skipped
@@ -591,7 +604,7 @@ defmodule Mix.Tasks.AshScylla.Migrate do
           Enum.each(statements, &Mix.shell().info("    #{&1}"))
           :ok
         else
-          case AshScylla.DataLayer.SchemaMigration.migrate(resource, repo) do
+          case SchemaMigration.migrate(resource, repo) do
             {:ok, _} ->
               Mix.shell().info("  #{inspect(resource)}: migrated successfully")
               :ok

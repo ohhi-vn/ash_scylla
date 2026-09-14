@@ -44,6 +44,8 @@ defmodule AshScylla.MigrationGenerator do
   alias AshScylla.DataLayer.Dsl
   alias AshScylla.DataLayer.SchemaUtils
   alias AshScylla.Migration
+  alias AshScylla.Search.Storage
+  alias Mix.Tasks.Format
 
   defstruct snapshot_path: nil,
             migration_path: nil,
@@ -93,54 +95,63 @@ defmodule AshScylla.MigrationGenerator do
           :ok
 
         {files, snapshots} ->
-          all_files = files ++ snapshots
-
-          cond do
-            opts.check ->
-              raise Ash.Error.Framework.PendingCodegen,
-                diff: all_files
-
-            opts.dry_run ->
-              migration_files =
-                Enum.filter(all_files, fn {file, _contents} ->
-                  String.ends_with?(file, ".exs")
-                end)
-
-              snapshot_files =
-                Enum.filter(all_files, fn {file, _contents} ->
-                  String.ends_with?(file, ".json")
-                end)
-
-              if migration_files != [] do
-                Mix.shell().info(
-                  "Migrations generated for #{length(migration_files)} resource(s):"
-                )
-
-                Enum.each(migration_files, fn {file, contents} ->
-                  Mix.shell().info("""
-                  --- #{Path.basename(file)} ---
-                  #{String.replace(contents, "\n", "\n  ")}
-                  """)
-                end)
-              end
-
-              if snapshot_files != [] do
-                Mix.shell().info(
-                  "Resource snapshots generated for #{length(snapshot_files)} resource(s)."
-                )
-
-                Enum.each(snapshot_files, fn {file, _contents} ->
-                  Mix.shell().info("  Snapshot: #{file}")
-                end)
-              end
-
-            true ->
-              Enum.each(all_files, fn {file, contents} ->
-                Mix.Generator.create_file(file, contents, force: true)
-              end)
-          end
+          handle_generated(files ++ snapshots, opts)
       end
     end
+  end
+
+  defp handle_generated(all_files, opts) do
+    cond do
+      opts.check ->
+        raise Ash.Error.Framework.PendingCodegen,
+          diff: all_files
+
+      opts.dry_run ->
+        report_dry_run(all_files)
+
+      true ->
+        Enum.each(all_files, fn {file, contents} ->
+          Mix.Generator.create_file(file, contents, force: true)
+        end)
+    end
+  end
+
+  defp report_dry_run(all_files) do
+    migration_files =
+      Enum.filter(all_files, fn {file, _contents} ->
+        String.ends_with?(file, ".exs")
+      end)
+
+    snapshot_files =
+      Enum.filter(all_files, fn {file, _contents} ->
+        String.ends_with?(file, ".json")
+      end)
+
+    report_migration_files(migration_files)
+    report_snapshot_files(snapshot_files)
+  end
+
+  defp report_migration_files([]), do: :ok
+
+  defp report_migration_files(migration_files) do
+    Mix.shell().info("Migrations generated for #{length(migration_files)} resource(s):")
+
+    Enum.each(migration_files, fn {file, contents} ->
+      Mix.shell().info("""
+      --- #{Path.basename(file)} ---
+      #{String.replace(contents, "\n", "\n  ")}
+      """)
+    end)
+  end
+
+  defp report_snapshot_files([]), do: :ok
+
+  defp report_snapshot_files(snapshot_files) do
+    Mix.shell().info("Resource snapshots generated for #{length(snapshot_files)} resource(s).")
+
+    Enum.each(snapshot_files, fn {file, _contents} ->
+      Mix.shell().info("  Snapshot: #{file}")
+    end)
   end
 
   @doc """
@@ -175,7 +186,7 @@ defmodule AshScylla.MigrationGenerator do
   # when find_default_repo raises (e.g. when the application isn't started).
   defp fallback_repo(resources) do
     resources
-    |> Enum.map(&AshScylla.DataLayer.Dsl.repo/1)
+    |> Enum.map(&Dsl.repo/1)
     |> Enum.reject(&is_nil/1)
     |> case do
       [repo | _] ->
@@ -203,7 +214,7 @@ defmodule AshScylla.MigrationGenerator do
 
     # Group resources by table to detect conflicts
     {managed_resources, _unmanaged_resources} =
-      Enum.split_with(resources, &AshScylla.DataLayer.Dsl.migrate?/1)
+      Enum.split_with(resources, &Dsl.migrate?/1)
 
     # Warn when multiple resources resolve to the same table name, which would
     # cause conflicting DDL (two CREATE TABLE statements for a single table).
@@ -250,7 +261,133 @@ defmodule AshScylla.MigrationGenerator do
         {mig_acc ++ migration_file, snapshot_acc}
       end)
 
-    {migration_files, snapshot_files}
+    # Generate search-table migration when the repo manages the search schema
+    # and no search snapshot marker exists yet. The search schema is fixed, so
+    # this is a one-shot emission rather than a per-resource diff.
+    {search_migrations, search_snapshots} =
+      search_schema_entries(
+        repo,
+        snapshot_path,
+        existing_snapshots,
+        migration_path,
+        opts,
+        repo_name
+      )
+
+    {migration_files ++ search_migrations, snapshot_files ++ search_snapshots}
+  end
+
+  # ── Search Schema Migration ──────────────────────────────────────────────
+
+  @search_snapshot_key "search"
+
+  @search_tables ["search_post_terms", "search_post_fields", "search_doc_stats"]
+
+  # Emits a dedicated search-tables migration (plus its snapshot marker) when
+  # the repo enables search and the marker does not exist. Returns
+  # `{[{path, contents}], [{path, contents}]}` pairs that flow through the
+  # same write/dry-run/check handling as resource migrations. The marker is
+  # only written together with the migration: a snapshots-only run must not
+  # suppress a later migration emission.
+  defp search_schema_entries(
+         repo,
+         snapshot_path,
+         existing_snapshots,
+         migration_path,
+         opts,
+         repo_name
+       )
+
+  defp search_schema_entries(nil, _snapshot_path, _existing, _migration_path, _opts, _repo_name),
+    do: {[], []}
+
+  defp search_schema_entries(
+         repo,
+         snapshot_path,
+         existing_snapshots,
+         migration_path,
+         opts,
+         repo_name
+       ) do
+    if search_enabled?(repo) && !opts.snapshots_only &&
+         !Map.has_key?(existing_snapshots, @search_snapshot_key) do
+      search_marker = search_marker_entry(snapshot_path, repo_name, opts)
+      search_migration = [search_migration_entry(migration_path, opts)]
+
+      {search_migration, [search_marker]}
+    else
+      {[], []}
+    end
+  end
+
+  defp search_enabled?(repo) do
+    function_exported?(repo, :search_enabled?, 0) and repo.search_enabled?()
+  end
+
+  defp search_migration_entry(migration_path, opts) do
+    migration_file = Path.join(migration_path, "#{timestamp()}_create_search_tables.exs")
+
+    module_name = AshScylla.Migrations.CreateSearchTables
+
+    statements =
+      [
+        Storage.create_post_terms_cql(nil),
+        Storage.create_post_fields_cql(nil),
+        Storage.create_doc_stats_cql(nil)
+      ]
+
+    contents = """
+    defmodule #{inspect(module_name)} do
+      @moduledoc \"\"\"
+      Migration for the AshScylla search engine tables.
+
+      This file was autogenerated with `mix ash.codegen`.
+      \"\"\"
+
+      use AshScylla.Schema
+
+      @impl AshScylla.Schema
+      def change do
+    [
+    #{render_cql_statements(statements)}
+    ]
+      end
+    end
+    """
+
+    contents = format(migration_file, contents, opts)
+
+    {migration_file, contents}
+  end
+
+  # Writes the marker snapshot that prevents the search migration from being
+  # re-emitted on every codegen run. Follows the same dev-suffix and
+  # dry-run/check handling as resource snapshots.
+  defp search_marker_entry(snapshot_path, repo_name, opts) do
+    snapshot_dir = Path.join(snapshot_path, repo_name)
+
+    if !opts.dry_run && !opts.check do
+      File.mkdir_p!(snapshot_dir)
+    end
+
+    dev_suffix = if opts.dev, do: "_dev", else: ""
+
+    marker_file =
+      Path.join(snapshot_dir, "#{@search_snapshot_key}#{dev_suffix}.json")
+
+    marker_json =
+      %{
+        "resource" => @search_snapshot_key,
+        "tables" => @search_tables,
+        "version" => 1
+      }
+      |> Jason.encode!(pretty: true)
+
+    if !opts.dry_run && !opts.check do
+      File.write!(marker_file, marker_json)
+    end
+
+    {marker_file, marker_json}
   end
 
   # ── Snapshot Management ──────────────────────────────────────────────────
@@ -270,7 +407,7 @@ defmodule AshScylla.MigrationGenerator do
     if File.dir?(snapshot_dir) do
       snapshot_dir
       |> File.ls!()
-      |> Enum.filter(&String.ends_with?(&1, ".json"))
+      |> Enum.filter(&(String.ends_with?(&1, ".json") and not String.starts_with?(&1, ".")))
       |> Enum.map(fn file ->
         path = Path.join(snapshot_dir, file)
         json = File.read!(path)
@@ -803,7 +940,7 @@ defmodule AshScylla.MigrationGenerator do
 
   defp format(path, string, opts) do
     if opts.format && !opts.dry_run && !opts.check do
-      {func, _} = Mix.Tasks.Format.formatter_for_file(path)
+      {func, _} = Format.formatter_for_file(path)
       func.(string)
     else
       string

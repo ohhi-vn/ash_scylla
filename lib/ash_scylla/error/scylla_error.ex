@@ -304,17 +304,7 @@ defmodule AshScylla.Error.ScyllaError do
     Enum.find_value(@error_patterns, {:unknown, :unknown, %{reason: reason}}, fn
       {pattern, type, sub_patterns} ->
         if String.contains?(reason, pattern) do
-          case sub_patterns do
-            [{sub_pattern, sub_type}] ->
-              if String.contains?(reason, sub_pattern) do
-                {sub_type, sub_type, %{type: :table_not_found, reason: reason}}
-              else
-                {type, type, %{reason: reason}}
-              end
-
-            [] ->
-              {type, type, %{reason: reason}}
-          end
+          categorize_sub_patterns(reason, type, sub_patterns)
         end
     end)
   end
@@ -323,6 +313,18 @@ defmodule AshScylla.Error.ScyllaError do
   defp categorize_xandra_error(reason) do
     Logger.warning("Unknown Xandra error reason type: #{inspect(reason)}")
     {:unknown, :unknown, %{reason: reason}}
+  end
+
+  defp categorize_sub_patterns(reason, type, [{sub_pattern, sub_type}]) do
+    if String.contains?(reason, sub_pattern) do
+      {sub_type, sub_type, %{type: :table_not_found, reason: reason}}
+    else
+      {type, type, %{reason: reason}}
+    end
+  end
+
+  defp categorize_sub_patterns(reason, type, []) do
+    {type, type, %{reason: reason}}
   end
 
   # --- Error builder ---

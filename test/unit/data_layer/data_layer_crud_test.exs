@@ -34,97 +34,96 @@ defmodule AshScylla.DataLayer.CrudTest do
       raw_params = unwrap_params(params)
       send(self(), {:ash_scylla_query, query, raw_params, opts})
 
-      id_bin = fn
-        id when is_binary(id) and byte_size(id) == 36 ->
-          elem(AshScylla.DataLayer.Types.uuid_string_to_binary(id), 1)
-
-        id ->
-          id
-      end
-
-      case query do
-        # --- inserts ---
-        "INSERT INTO test_ks.crud_items" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
-
-        "INSERT INTO test_ks.lwt_items" <> _ ->
-          {:ok, %Xandra.Page{content: [[false]]}}
-
-        "INSERT INTO test_ks.lwt_success_items" <> _ ->
-          {:ok, %Xandra.Page{content: [[true]]}}
-
-        # --- batch ---
-        "BEGIN BATCH" <> _ ->
-          {:ok, %Xandra.Void{}}
-
-        # --- updates ---
-        "UPDATE test_ks.crud_items SET" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
-
-        "UPDATE test_ks.lwt_items SET" <> _ ->
-          {:ok, %Xandra.Page{content: []}}
-
-        # --- deletes ---
-        "DELETE FROM test_ks.crud_items WHERE id = ?" ->
-          {:ok, %Xandra.Page{content: []}}
-
-        "DELETE FROM test_ks.crud_items WHERE status = ?" ->
-          {:ok, %Xandra.Page{content: []}}
-
-        # --- selects (real Xandra format: positional rows + string column names) ---
-        "SELECT * FROM test_ks.crud_items WHERE id = ? LIMIT 1" ->
-          [id] = raw_params
-
-          if id == "bad-fetch" do
-            {:error, %Xandra.ConnectionError{reason: :timeout, action: nil}}
-          else
-            # Real Xandra returns UUID as 16-byte binary + string column names
-            {:ok,
-             %Xandra.Page{
-               content: [[id_bin.(id), "Ada", "active", 42]],
-               columns: ["id", "name", "status", "age"]
-             }}
-          end
-
-        "SELECT * FROM test_ks.lwt_items WHERE id = ? LIMIT 1" ->
-          [id] = raw_params
-
-          {:ok,
-           %Xandra.Page{
-             content: [[id_bin.(id), "Grace", "inactive"]],
-             columns: ["id", "name", "status"]
-           }}
-
-        "SELECT * FROM test_ks.crud_items WHERE status = ? LIMIT ? ALLOW FILTERING" ->
-          {:ok,
-           %Xandra.Page{
-             content: [
-               [
-                 elem(
-                   AshScylla.DataLayer.Types.uuid_string_to_binary(
-                     "550e8400-e29b-41d4-a716-446655440000"
-                   ),
-                   1
-                 ),
-                 "Ada",
-                 "active",
-                 42
-               ]
-             ],
-             columns: ["id", "name", "status", "age"]
-           }}
-
-        "DELETE FROM test_ks.crud_items WHERE status = ? ALLOW FILTERING" ->
-          {:ok, %Xandra.Page{content: []}}
-
-        "SELECT COUNT(*) FROM test_ks.crud_items" <> _ ->
-          {:ok, %Xandra.Page{content: [[2]]}}
-
-        # --- fallback ---
-        _ ->
+      case write_result(query) || select_result(query, raw_params) do
+        nil ->
           {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
+
+        result ->
+          result
       end
     end
+
+    # --- writes ---
+    defp write_result("INSERT INTO test_ks.crud_items" <> _), do: {:ok, %Xandra.Page{content: []}}
+
+    defp write_result("INSERT INTO test_ks.lwt_items" <> _),
+      do: {:ok, %Xandra.Page{content: [[false]]}}
+
+    defp write_result("INSERT INTO test_ks.lwt_success_items" <> _),
+      do: {:ok, %Xandra.Page{content: [[true]]}}
+
+    defp write_result("BEGIN BATCH" <> _), do: {:ok, %Xandra.Void{}}
+
+    defp write_result("UPDATE test_ks.crud_items SET" <> _), do: {:ok, %Xandra.Page{content: []}}
+
+    defp write_result("UPDATE test_ks.lwt_items SET" <> _), do: {:ok, %Xandra.Page{content: []}}
+
+    defp write_result("DELETE FROM test_ks.crud_items WHERE id = ?"),
+      do: {:ok, %Xandra.Page{content: []}}
+
+    defp write_result("DELETE FROM test_ks.crud_items WHERE status = ?"),
+      do: {:ok, %Xandra.Page{content: []}}
+
+    defp write_result("DELETE FROM test_ks.crud_items WHERE status = ? ALLOW FILTERING"),
+      do: {:ok, %Xandra.Page{content: []}}
+
+    defp write_result(_), do: nil
+
+    # --- selects (real Xandra format: positional rows + string column names) ---
+    defp select_result("SELECT * FROM test_ks.crud_items WHERE id = ? LIMIT 1", raw_params) do
+      [id] = raw_params
+
+      if id == "bad-fetch" do
+        {:error, %Xandra.ConnectionError{reason: :timeout, action: nil}}
+      else
+        # Real Xandra returns UUID as 16-byte binary + string column names
+        {:ok,
+         %Xandra.Page{
+           content: [[id_bin(id), "Ada", "active", 42]],
+           columns: ["id", "name", "status", "age"]
+         }}
+      end
+    end
+
+    defp select_result("SELECT * FROM test_ks.lwt_items WHERE id = ? LIMIT 1", raw_params) do
+      [id] = raw_params
+
+      {:ok,
+       %Xandra.Page{
+         content: [[id_bin(id), "Grace", "inactive"]],
+         columns: ["id", "name", "status"]
+       }}
+    end
+
+    defp select_result(
+           "SELECT * FROM test_ks.crud_items WHERE status = ? LIMIT ? ALLOW FILTERING",
+           _raw_params
+         ) do
+      {:ok,
+       %Xandra.Page{
+         content: [
+           [
+             elem(uuid_string_to_binary("550e8400-e29b-41d4-a716-446655440000"), 1),
+             "Ada",
+             "active",
+             42
+           ]
+         ],
+         columns: ["id", "name", "status", "age"]
+       }}
+    end
+
+    defp select_result("SELECT COUNT(*) FROM test_ks.crud_items" <> _, _raw_params) do
+      {:ok, %Xandra.Page{content: [[2]]}}
+    end
+
+    defp select_result(_, _), do: nil
+
+    defp id_bin(id) when is_binary(id) and byte_size(id) == 36 do
+      elem(uuid_string_to_binary(id), 1)
+    end
+
+    defp id_bin(id), do: id
   end
 
   # ---------------------------------------------------------------------------

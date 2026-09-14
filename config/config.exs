@@ -1,5 +1,8 @@
 import Config
 
+# Required by Ash >= 3.33 for string length constraints.
+config :ash, default_string_length_count: :codepoints
+
 # This file contains configuration examples for AshScylla with connection pool tuning.
 # Copy the appropriate configuration to your app's config/config.exs
 

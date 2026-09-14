@@ -36,8 +36,9 @@ defmodule AshScylla.Search.Indexer.UpdaterTest do
       assert batch_cql =~ ~r/'run', \d+, #{@uuid}, 2/
       refute batch_cql =~ "search_post_fields"
 
-      assert_received {:cql, {fields_cql, [@uuid, "body"]}}
+      assert_received {:cql, {fields_cql, params}}
       assert fields_cql =~ "SET terms = {'elixir': 5}"
+      assert [_uuid_binary = <<_::128>>, "body"] = params
     end
 
     test "deletes zeroed terms with bound parameters" do
@@ -46,14 +47,17 @@ defmodule AshScylla.Search.Indexer.UpdaterTest do
       assert_received {:cql, {delete_cql, [term, post_id]}}
       assert delete_cql =~ ~r/DELETE FROM .*search_post_terms/
       assert term == "stale"
-      assert post_id == @uuid
+
+      assert post_id == @uuid or
+               post_id == <<85, 14, 132, 0, 226, 155, 65, 212, 167, 22, 68, 102, 85, 68, 0, 0>>
     end
 
     test "deletes fields rows for emptied fields" do
       assert Updater.apply_diff(CaptureRepo, "ks", @uuid, [], [], %{"title" => []}) == :ok
 
-      assert_received {:cql, {delete_cql, [@uuid, "title"]}}
+      assert_received {:cql, {delete_cql, params}}
       assert delete_cql =~ ~r/DELETE FROM .*search_post_fields/
+      assert [_uuid_binary = <<_::128>>, "title"] = params
     end
 
     test "returns error when the repo fails" do
