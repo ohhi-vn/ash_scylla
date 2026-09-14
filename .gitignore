@@ -30,3 +30,5 @@ ash_scylla-*.tar
 mise.toml
 benchmarks/results
 priv/*
+
+._*

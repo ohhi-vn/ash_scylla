@@ -86,7 +86,7 @@ defmodule AshScylla.Search.Indexer.Deleter do
 
       query = "DELETE FROM #{ks}.#{table} WHERE term = ? AND shard = #{shard} AND post_id = ?"
 
-      case repo.query(query, [term, uuid]) do
+      case repo.query(query, [term, uuid_param(uuid)]) do
         {:ok, _} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
@@ -110,7 +110,7 @@ defmodule AshScylla.Search.Indexer.Deleter do
     ks = Identifier.quote_name(keyspace)
     table = Identifier.quote_name("search_post_fields")
 
-    case repo.query("DELETE FROM #{ks}.#{table} WHERE post_id = ?", [uuid]) do
+    case repo.query("DELETE FROM #{ks}.#{table} WHERE post_id = ?", [uuid_param(uuid)]) do
       {:ok, _} -> :ok
       {:error, reason} -> {:error, reason}
     end
@@ -120,9 +120,21 @@ defmodule AshScylla.Search.Indexer.Deleter do
     ks = Identifier.quote_name(keyspace)
     table = Identifier.quote_name("search_post_fields")
 
-    case repo.query("DELETE FROM #{ks}.#{table} WHERE post_id = ? AND field = ?", [uuid, field]) do
+    case repo.query("DELETE FROM #{ks}.#{table} WHERE post_id = ? AND field = ?", [
+           uuid_param(uuid),
+           field
+         ]) do
       {:ok, _} -> :ok
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # Xandra binds uuid params as 16-byte binaries; uuid strings must be
+  # converted the same way the data layer does for resource queries.
+  defp uuid_param(uuid) do
+    case AshScylla.DataLayer.Types.uuid_string_to_binary(uuid) do
+      {:ok, binary} -> binary
+      :error -> uuid
     end
   end
 end

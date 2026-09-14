@@ -71,7 +71,7 @@ defmodule AshScylla.Search.Indexer.Updater do
       result =
         if terms == [] do
           repo.query("DELETE FROM #{ks}.#{table} WHERE post_id = ? AND field = ?", [
-            uuid,
+            uuid_param(uuid),
             field
           ])
         else
@@ -84,7 +84,7 @@ defmodule AshScylla.Search.Indexer.Updater do
           cql =
             "UPDATE #{ks}.#{table} SET terms = {#{map_literal}} WHERE post_id = ? AND field = ?"
 
-          repo.query(cql, [uuid, field])
+          repo.query(cql, [uuid_param(uuid), field])
         end
 
       case result do
@@ -92,5 +92,14 @@ defmodule AshScylla.Search.Indexer.Updater do
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
+  end
+
+  # Xandra binds uuid params as 16-byte binaries; uuid strings must be
+  # converted the same way the data layer does for resource queries.
+  defp uuid_param(uuid) do
+    case AshScylla.DataLayer.Types.uuid_string_to_binary(uuid) do
+      {:ok, binary} -> binary
+      :error -> uuid
+    end
   end
 end

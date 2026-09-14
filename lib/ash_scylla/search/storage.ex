@@ -21,6 +21,7 @@ defmodule AshScylla.Search.Storage do
   """
 
   alias AshScylla.Identifier
+  alias Xandra
 
   @doc """
   Returns the CQL statement to create the `search_post_terms` table.
@@ -134,13 +135,27 @@ defmodule AshScylla.Search.Storage do
       ks = Identifier.quote_name(keyspace)
       table = Identifier.quote_name("search_post_fields")
 
-      case repo.query("SELECT field, terms FROM #{ks}.#{table} WHERE post_id = ?", [uuid]) do
+      case repo.query("SELECT field, terms FROM #{ks}.#{table} WHERE post_id = ?", [
+             uuid_param(uuid)
+           ]) do
         {:ok, %{rows: rows}} ->
           {:ok, rows_to_field_maps(rows)}
+
+        {:ok, %Xandra.Page{content: content}} ->
+          {:ok, rows_to_field_maps(List.wrap(content))}
 
         {:error, reason} ->
           {:error, reason}
       end
+    end
+  end
+
+  # Xandra binds uuid params as 16-byte binaries; uuid strings must be
+  # converted the same way the data layer does for resource queries.
+  defp uuid_param(uuid) do
+    case AshScylla.DataLayer.Types.uuid_string_to_binary(uuid) do
+      {:ok, binary} -> binary
+      :error -> uuid
     end
   end
 
