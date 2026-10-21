@@ -487,7 +487,8 @@ defmodule AshScylla.DataLayer.ComprehensiveTest do
   describe "distinct/3 - multiple partition key columns" do
     test "accepts multiple partition key columns" do
       assert {:ok, query} = DataLayer.distinct(base_query(), [:id], Resource)
-      assert query.select == [:id]
+      assert query.distinct == [:id]
+      assert query.select == nil
     end
   end
 
@@ -500,7 +501,7 @@ defmodule AshScylla.DataLayer.ComprehensiveTest do
   describe "distinct/3 - empty distinct columns list" do
     test "empty list is vacuously all PK, succeeds with empty select" do
       assert {:ok, query} = DataLayer.distinct(base_query(), [], Resource)
-      assert query.select == []
+      assert query.distinct == []
     end
   end
 
@@ -508,29 +509,31 @@ defmodule AshScylla.DataLayer.ComprehensiveTest do
   # 9. DataLayer.calculate/3
   # ===========================================================================
 
-  describe "calculate/3 - multiple calculations accumulate" do
-    test "prepends multiple calculations to context" do
-      calc1 = %{name: :calc1, module: CalculateModule, opts: []}
-      calc2 = %{name: :calc2, module: CalculateModule, opts: []}
+  describe "add_calculations/3 - multiple calculations accumulate" do
+    test "accumulates multiple calculations in context" do
+      calc1 = %Ash.Query.Calculation{name: :calc1, module: CalculateModule, opts: []}
+      calc2 = %Ash.Query.Calculation{name: :calc2, module: CalculateModule, opts: []}
 
-      assert {:ok, query} = DataLayer.calculate(base_query(), calc1, Resource)
-      assert {:ok, query} = DataLayer.calculate(query, calc2, Resource)
+      assert {:ok, query} = DataLayer.add_calculations(base_query(), [{calc1, 1}], Resource)
+      assert {:ok, query} = DataLayer.add_calculations(query, [{calc2, 2}], Resource)
 
       calculations = Map.get(query.context, :calculations, [])
       assert length(calculations) == 2
-      names = Enum.map(calculations, & &1.name)
+      names = Enum.map(calculations, &elem(&1, 0).name)
       assert :calc1 in names
       assert :calc2 in names
     end
   end
 
-  describe "calculate/3 - module without calculate/2 function" do
-    test "handles module that doesn't export calculate/2 gracefully" do
-      calc = %{name: :no_calc, module: NoCalculateModule, opts: []}
-      assert {:ok, query} = DataLayer.calculate(base_query(), calc, Resource)
+  describe "add_calculations/3 - module without calculate/2 function" do
+    test "accepts a calculation whose module does not export calculate/2" do
+      calc = %Ash.Query.Calculation{name: :no_calc, module: NoCalculateModule, opts: []}
+
+      assert {:ok, query} = DataLayer.add_calculations(base_query(), [{calc, 1}], Resource)
+
       calculations = Map.get(query.context, :calculations, [])
       assert length(calculations) == 1
-      assert hd(calculations).name == :no_calc
+      assert elem(hd(calculations), 0).name == :no_calc
     end
   end
 
@@ -723,7 +726,6 @@ defmodule AshScylla.DataLayer.ComprehensiveTest do
         :filter,
         :limit,
         :select,
-        :multitenancy,
         :bulk_create,
         :upsert,
         :update_query,
@@ -733,6 +735,14 @@ defmodule AshScylla.DataLayer.ComprehensiveTest do
       ]
 
       for f <- supported, do: assert(DataLayer.can?(nil, f) == true)
+    end
+
+    test "reports the multitenancy capability per resource" do
+      # The capability depends on the strategy the resource declares: the
+      # data layer isolates a tenant by an attribute of the row, by the
+      # keyspace the statement is issued against, or by surfacing the tenant
+      # in the execution context.
+      assert DataLayer.can?(nil, :multitenancy) == true
     end
   end
 

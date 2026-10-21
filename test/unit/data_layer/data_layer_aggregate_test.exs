@@ -131,6 +131,11 @@ defmodule AshScylla.DataLayer.AggregateTest do
       table("agg_items")
       keyspace("test_ks")
       consistency(:one)
+      # `age` is aggregated over in these tests. An aggregate reads a column,
+      # and a column that is neither part of the primary key nor indexed
+      # cannot be read without ALLOW FILTERING — so it has to be indexed for
+      # the aggregate to be a legitimate query.
+      secondary_index(:age)
     end
 
     attributes do

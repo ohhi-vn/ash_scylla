@@ -5,6 +5,99 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0]
+
+### Added
+
+- **Keyset pagination**: a cursor identifies a row, and the page that follows
+  it holds exactly the rows on the other side of it. The cursor is decoded
+  through `Ash.Page.Keyset.filter/4`, so the cursors the library hands out are
+  the cursors it accepts, and a malformed cursor fails with
+  `Ash.Error.Page.InvalidKeyset`. A keyset-paginated read has to restrict the
+  partition key — ScyllaDB can only order the rows of a single partition — and
+  a read that cannot be ordered is refused with an explicit error instead of
+  returning an arbitrarily ordered page.
+- **A declaration of the physical key layout**: the `scylla` block accepts
+  `partition_key` and `clustering_key` (with a clustering order), so a
+  composite primary key can be split into a partition key and its clustering
+  columns. A resource that declares neither keeps the composite partition key
+  it had before.
+- **Tenant isolation**: a resource that declares the `:attribute`
+  multitenancy strategy records the tenant of a write in its multitenancy
+  column, and a resource that declares the `:keyspace` strategy issues its
+  statements against the keyspace of the request's tenant.
+- **A per-action consistency level**: the `scylla` block's
+  `per_action_consistency` option is honoured — a read uses the level
+  declared for the read action, a write the one declared for its own.
+- **Secondary index options**: the options a secondary index declares are
+  rendered into the generated `CREATE INDEX` statement. CQL only accepts
+  options on a custom index, so an index that carries options is generated as
+  one.
+- **An explicit time-to-live on updates**: a write applies the time-to-live
+  the resource declares, so an update gives the row a fresh one.
+
+### Changed
+
+- **Reads return every matching row.** A read used to be truncated at the
+  first page of server responses, so a query that matched more rows than
+  fitted in one page returned only part of them. The read path now drains
+  every page and applies the query's limit to the rows it accumulated.
+  Applications that relied on the truncation will see more rows.
+- **Changeset filters are applied.** The filter attached to a changeset — the
+  mechanism behind `optimistic_lock` and filter-based policies — is now part
+  of the `WHERE` clause of the update and delete it guards. A write whose
+  condition no longer holds is rejected with a stale-record error and leaves
+  the row untouched, where it used to be applied regardless.
+- **Relationship aggregates are computed with one statement.** The aggregate
+  of every record of a read used to be computed with a statement of its own;
+  it is now computed with a single grouped statement over the related table,
+  so the number of statements a read issues no longer grows with the number of
+  records it returned. The per-record path is still selectable through the
+  `:relationship_aggregate_strategy` application environment variable.
+- **An unsupported filter operator is rejected.** An operator the data layer
+  cannot express in CQL used to be turned into an equality test — quietly
+  returning the wrong rows. It now raises `AshScylla.Error`, naming the
+  operator. `can?({:filter_expr, expr})` reports the operators the data
+  layer can translate, so Ash refuses the filter before a statement is built.
+- **The `scylla` block validates its declarations.** An option the block does
+  not define, or an option whose value is not allowed, is refused when the
+  resource is compiled, with a message that names the option.
+- **A resource is bound to its domain.** The table a resource reads from and
+  writes to is derived from its domain, so two resources with the same name in
+  different domains resolve to different tables. The repository a resource's
+  statements are issued through is resolved from the resource's own
+  declaration, then from the repository configured for its domain, then from
+  the resource's `@repo` attribute.
+- **The repository's execution switches are honoured.** A repository that
+  disables lightweight transactions or atomic actions is honoured by the
+  resources bound to it, even when they declare them.
+- **An upsert honours the identity it is given.** An upsert that names an
+  identity is validated against that identity's columns, which are read from
+  the identity Ash resolved for the request. The identity is no longer
+  discarded, so an upsert whose identity names columns other than the
+  resource's primary key is now refused with an `AshScylla.Error` naming the
+  identity, the columns it names, and the primary key — rather than quietly
+  matching on the primary key and updating a different row than the one that
+  was asked for. A ScyllaDB conditional insert can only match on the primary
+  key, so an identity over other columns has no expressible form. Declare the
+  identity over the primary key, or use a plain upsert. An upsert with no
+  identity is unaffected.
+
+### Fixed
+
+- **An offset is refused.** A read that requested an offset used to be
+  answered with an unfiltered result; it now raises `AshScylla.Error`, naming
+  the offset. Use keyset pagination instead.
+- **A `SUM`, `AVG`, `MIN` or `MAX` aggregate has to name its field.** The
+  aggregate used to be emitted against the whole row — `SUM(*)`, which CQL
+  does not accept. It is now refused with an explicit error.
+- **A grouped aggregate read.** The grouping of an aggregate read is honoured
+  and the statement carries the `GROUP BY` clause. The grouping is requested
+  through the query's context — `Ash.Query.set_context(query, %{group_by:
+  [:status]})` — because Ash itself has no group-by of its own.
+- **A malformed keyset cursor** fails with `Ash.Error.Page.InvalidKeyset`
+  instead of being answered with an unfiltered result.
+
 ## [1.11.0]
 
 ### Added

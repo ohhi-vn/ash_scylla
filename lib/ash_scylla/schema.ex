@@ -89,6 +89,28 @@ defmodule AshScylla.Schema do
 
   @callback change() :: [cql() | t()]
 
+  @doc """
+  The resource a migration belongs to.
+
+  A generated migration records the resource it was generated for, so that the
+  migration can be applied to the keyspace of that resource — and not to the
+  keyspace of whichever repository happens to run the migration.
+
+  A migration that records no resource (a hand-written one, or one generated
+  before the target was recorded) is applied to the keyspace of the session.
+  """
+  @callback target_resource() :: module() | nil
+
+  @doc """
+  The domain a migration belongs to.
+
+  The domain is reported by the migration run, so that a run spanning several
+  domains names the domain each migration belongs to.
+  """
+  @callback target_domain() :: module() | nil
+
+  @optional_callbacks change: 0, target_resource: 0, target_domain: 0
+
   @doc false
   defmacro __using__(_opts) do
     quote do
@@ -97,7 +119,51 @@ defmodule AshScylla.Schema do
       @doc false
       def change, do: []
 
-      defoverridable change: 0
+      @doc false
+      def target_resource, do: nil
+
+      @doc false
+      def target_domain, do: nil
+
+      defoverridable change: 0, target_resource: 0, target_domain: 0
+    end
+  end
+
+  @doc """
+  The keyspace a migration module is applied to, and the domain it belongs to.
+
+  A migration that records the resource it was generated for is applied to the
+  keyspace of that resource — so that a run spanning several domains applies
+  each domain's migrations to that domain's keyspace. A migration that records
+  no resource (a hand-written one, or one generated before the target was
+  recorded) is applied to `fallback_keyspace`, the keyspace of the session.
+  """
+  @spec target(module(), String.t() | nil) :: %{
+          keyspace: String.t() | nil,
+          domain: module() | nil,
+          resource: module() | nil
+        }
+  def target(module, fallback_keyspace) do
+    resource = target_of(module, :target_resource)
+    domain = target_of(module, :target_domain)
+
+    keyspace =
+      case resource do
+        nil ->
+          fallback_keyspace
+
+        resource ->
+          AshScylla.DataLayer.Resolution.keyspace(resource) || fallback_keyspace
+      end
+
+    %{keyspace: keyspace, domain: domain, resource: resource}
+  end
+
+  defp target_of(module, function) do
+    if function_exported?(module, function, 0) do
+      apply(module, function, [])
+    else
+      nil
     end
   end
 

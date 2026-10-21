@@ -12,10 +12,13 @@ defmodule AshScylla.SearchMigrationIntegrationTest do
 
   use ExUnit.Case, async: false
 
-  require Logger
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   alias AshScylla.Search.Storage
 
   defp direct_connect?, do: System.get_env("SCYLLA_DIRECT") != nil
@@ -68,7 +71,15 @@ defmodule AshScylla.SearchMigrationIntegrationTest do
       end
 
       on_exit(fn ->
-        AshScylla.Connection.stop(AshScylla.TestRepo)
+        # The connection may already be gone — stopping it is best effort.
+        try do
+          AshScylla.Connection.stop(AshScylla.TestRepo)
+        catch
+          :exit, _reason -> :ok
+        rescue
+          _error -> :ok
+        end
+
         Application.put_env(:ash_scylla, AshScylla.TestRepo, previous_env || [])
       end)
 
@@ -109,46 +120,36 @@ defmodule AshScylla.SearchMigrationIntegrationTest do
   defp pad(i), do: to_string(i)
 
   test "dry run reports the search migration" do
-    if direct_connect?() do
-      output =
-        ExUnit.CaptureIO.capture_io(fn ->
-          AshScylla.Extension.migrate(["--dry-run"])
-        end)
+    output =
+      ExUnit.CaptureIO.capture_io(fn ->
+        AshScylla.Extension.migrate(["--dry-run"])
+      end)
 
-      assert output =~ "create_search_tables"
-      assert output =~ "DRY RUN"
-      assert output =~ "3 statement(s)"
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
-    end
+    assert output =~ "create_search_tables"
+    assert output =~ "DRY RUN"
+    assert output =~ "3 statement(s)"
   end
 
   test "real execution creates tables and is idempotent", %{migration_file: migration_file} do
-    if direct_connect?() do
-      assert File.exists?(migration_file)
+    assert File.exists?(migration_file)
 
-      # First run creates the tables; auto-created keyspace comes with it.
-      AshScylla.Extension.migrate([])
+    # First run creates the tables; auto-created keyspace comes with it.
+    AshScylla.Extension.migrate([])
 
-      assert tables_created?([
-               "search_post_terms",
-               "search_post_fields",
-               "search_doc_stats"
-             ])
+    assert tables_created?([
+             "search_post_terms",
+             "search_post_fields",
+             "search_doc_stats"
+           ])
 
-      # Second run must succeed unchanged (idempotent DDL).
-      AshScylla.Extension.migrate([])
+    # Second run must succeed unchanged (idempotent DDL).
+    AshScylla.Extension.migrate([])
 
-      assert tables_created?([
-               "search_post_terms",
-               "search_post_fields",
-               "search_doc_stats"
-             ])
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
-    end
+    assert tables_created?([
+             "search_post_terms",
+             "search_post_fields",
+             "search_doc_stats"
+           ])
   end
 
   defp tables_created?(tables) do

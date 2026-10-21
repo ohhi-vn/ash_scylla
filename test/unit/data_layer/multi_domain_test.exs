@@ -217,4 +217,228 @@ defmodule AshScylla.DataLayer.MultiDomainTest do
                )
     end
   end
+
+  # ── The repository a resource is bound to ──────────────────────────────────
+
+  defmodule RepoResolutionDomain do
+    use Ash.Domain, otp_app: :ash_scylla, validate_config_inclusion?: false
+
+    resources do
+      resource(AshScylla.MultiDomainTest.RepoResolutionDomain.DeclaresRepo)
+    end
+  end
+
+  defmodule RepoResolutionDomain.DeclaresRepo do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: AshScylla.MultiDomainTest.RepoResolutionDomain,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl
+
+    scylla do
+      repo(AshScylla.TestRepo)
+      keyspace("ash_scylla_test")
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+    end
+
+    actions do
+      defaults([:create, :read])
+    end
+  end
+
+  defmodule AttributeRepoResource do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl
+
+    # The data layer reads this attribute at runtime, when it resolves the
+    # repository of a resource that declares none.
+    @repo AshScylla.SecondTestRepo
+
+    scylla do
+      keyspace("ash_scylla_test")
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+    end
+
+    actions do
+      defaults([:create, :read])
+    end
+  end
+
+  defmodule NoRepoResource do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl
+
+    scylla do
+      keyspace("ash_scylla_test")
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+    end
+
+    actions do
+      defaults([:create, :read])
+    end
+  end
+
+  describe "the repository a resource is bound to" do
+    test "the repository the resource declares wins" do
+      query =
+        DataLayer.resource_to_query(RepoResolutionDomain.DeclaresRepo, RepoResolutionDomain)
+
+      assert query.repo == AshScylla.TestRepo
+    end
+
+    test "the repository configured for the domain comes next" do
+      # The resources of `AshScylla.ThirdTestDomain` declare no repository of
+      # their own; the repository configured for the domain serves them.
+      query =
+        DataLayer.resource_to_query(
+          AshScylla.ThirdTestDomain.Resource,
+          AshScylla.ThirdTestDomain
+        )
+
+      assert query.repo == AshScylla.SecondTestRepo
+    end
+
+    test "the resource's @repo attribute comes after the domain's repository" do
+      query = DataLayer.resource_to_query(AttributeRepoResource, nil)
+      assert query.repo == AshScylla.SecondTestRepo
+    end
+
+    test "a resource with no repository at all is refused with an explicit error" do
+      assert_raise RuntimeError, ~r/No repo configured for .*NoRepoResource/, fn ->
+        DataLayer.resource_to_query(NoRepoResource, nil)
+      end
+    end
+  end
+
+  # ── The multitenancy capability ────────────────────────────────────────────
+
+  defmodule AttributeTenantResource do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl, only: [scylla: 1]
+
+    scylla do
+      repo(AshScylla.TestRepo)
+      keyspace("ash_scylla_test")
+    end
+
+    multitenancy do
+      strategy(:attribute)
+      attribute(:org_id)
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+      attribute(:org_id, :string, public?: true)
+    end
+
+    actions do
+      defaults([:create, :read])
+    end
+  end
+
+  defmodule ContextTenantResource do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl, only: [scylla: 1]
+
+    scylla do
+      repo(AshScylla.TestRepo)
+      keyspace("ash_scylla_test")
+    end
+
+    multitenancy do
+      strategy(:context)
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+    end
+
+    actions do
+      defaults([:create, :read])
+    end
+  end
+
+  describe "the multitenancy capability" do
+    test "is claimed for the strategies the data layer implements" do
+      assert DataLayer.can?(AttributeTenantResource, :multitenancy) == true
+    end
+
+    test "is claimed for the context strategy, whose tenant is surfaced in the context" do
+      assert DataLayer.can?(ContextTenantResource, :multitenancy) == true
+    end
+
+    test "is not claimed for a resource that declares no strategy" do
+      assert DataLayer.can?(AshScylla.TestResource, :multitenancy) == false
+    end
+  end
+
+  # ── The repository-level execution switches ────────────────────────────────
+
+  defmodule LwtResource do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl
+
+    scylla do
+      repo(AshScylla.TestRepo)
+      keyspace("ash_scylla_test")
+      lwt(true)
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+    end
+
+    actions do
+      defaults([:create, :read])
+    end
+  end
+
+  describe "the repository-level execution switches" do
+    test "a repository that disables lightweight transactions is honoured" do
+      # The test repository does not disable LWT, so the resource's own
+      # declaration is what decides.
+      assert DataLayer.prefer_transaction?(LwtResource) == true
+      assert DataLayer.prefer_transaction_for_atomic_updates?(LwtResource) == true
+    end
+
+    test "a resource that does not declare LWT never prefers a transaction" do
+      assert DataLayer.prefer_transaction?(AshScylla.TestResource) == false
+    end
+  end
 end

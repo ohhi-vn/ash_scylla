@@ -13,9 +13,13 @@ defmodule AshScylla.MigrationFlowIntegrationTest do
   require Logger
 
   alias AshScylla.ScyllaContainer, warn: false
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defp direct_connect?, do: System.get_env("SCYLLA_DIRECT") != nil
 
   defp direct_host do
@@ -269,24 +273,187 @@ defmodule AshScylla.MigrationFlowIntegrationTest do
       keyspace: ks,
       scylla_nodes: scylla_nodes
     } do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table = "flow_bare_table"
+      table = "flow_bare_table"
 
-        statements = [
-          ~s[CREATE TABLE IF NOT EXISTS "#{table}" (id UUID PRIMARY KEY, name TEXT, email TEXT)],
-          ~s[CREATE INDEX IF NOT EXISTS idx_#{table}_email ON "#{table}" (email)]
-        ]
+      statements = [
+        ~s[CREATE TABLE IF NOT EXISTS "#{table}" (id UUID PRIMARY KEY, name TEXT, email TEXT)],
+        ~s[CREATE INDEX IF NOT EXISTS idx_#{table}_email ON "#{table}" (email)]
+      ]
 
-        assert {:ok, _} =
-                 AshScylla.Migrator.run(
-                   scylla_nodes,
-                   statements,
-                   keyspace: ks
-                 )
+      assert {:ok, _} =
+               AshScylla.Migrator.run(
+                 scylla_nodes,
+                 statements,
+                 keyspace: ks
+               )
 
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
+          [{"text", ks}, {"text", table}]
+        )
+
+      assert table in extract_column(page, "table_name"),
+             "Table #{table} should exist in keyspace #{ks}"
+
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          "SELECT index_name FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?",
+          [{"text", ks}, {"text", table}]
+        )
+
+      assert "idx_#{table}_email" in extract_column(page, "index_name"),
+             "Index should exist"
+
+      {:ok, _} =
+        Xandra.execute(
+          conn,
+          ~s[INSERT INTO #{ks}."#{table}" (id, name, email) VALUES (uuid(), 'test', 'test@example.com')]
+        )
+
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          ~s[SELECT * FROM #{ks}."#{table}" WHERE name = 'test' ALLOW FILTERING]
+        )
+
+      assert (page.content || []) != []
+    end
+
+    test "Migrator.run/3 auto-migrate via SchemaMigration.generate", %{
+      conn: conn,
+      keyspace: ks,
+      scylla_nodes: scylla_nodes
+    } do
+      table = "flow_auto_migrate"
+
+      resource =
+        build_flow_resource(table, ks, [
+          {:id, :uuid, [primary_key?: true]},
+          {:name, :string},
+          {:email, :string},
+          {:score, :integer}
+        ])
+
+      statements = AshScylla.DataLayer.SchemaMigration.generate(resource)
+
+      create_stmt = Enum.find(statements, &String.starts_with?(&1, "CREATE TABLE"))
+      assert create_stmt
+      assert create_stmt =~ ~s[CREATE TABLE IF NOT EXISTS "#{ks}"."#{table}"]
+
+      # Indexes (if any) should remain unqualified and rely on keyspace context.
+      Enum.each(statements, fn stmt ->
+        if String.starts_with?(stmt, "CREATE INDEX") do
+          refute stmt =~ ~s("#{ks}".),
+                 "CREATE INDEX should not contain keyspace prefix: #{stmt}"
+        end
+      end)
+
+      assert {:ok, _} =
+               AshScylla.Migrator.run(
+                 scylla_nodes,
+                 statements,
+                 keyspace: ks
+               )
+
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
+          [{"text", ks}, {"text", table}]
+        )
+
+      assert table in extract_column(page, "table_name")
+    end
+
+    test "SchemaMigration.generate renders CQL without keyspace prefix", %{conn: _conn} do
+      resource =
+        build_flow_resource(
+          "flow_render_test",
+          test_keyspace(),
+          [
+            {:id, :uuid, [primary_key?: true]},
+            {:name, :string}
+          ],
+          indexes: [{nil, :name}]
+        )
+
+      statements = AshScylla.DataLayer.SchemaMigration.generate(resource)
+
+      create_stmt = Enum.find(statements, &String.starts_with?(&1, "CREATE TABLE"))
+      assert create_stmt
+
+      assert create_stmt =~
+               ~s[CREATE TABLE IF NOT EXISTS "#{test_keyspace()}"."flow_render_test"]
+
+      index_stmt = Enum.find(statements, &String.starts_with?(&1, "CREATE INDEX"))
+      assert index_stmt
+
+      refute index_stmt =~ ~s("#{test_keyspace()}"),
+             "CREATE INDEX should not contain keyspace prefix: #{index_stmt}"
+
+      assert index_stmt =~ ~s[ON "flow_render_test"]
+    end
+
+    test "migrate then CRUD works", %{conn: conn, keyspace: ks, scylla_nodes: scylla_nodes} do
+      table = "flow_crud_test"
+
+      statements = [
+        ~s[CREATE TABLE IF NOT EXISTS "#{table}" (id UUID PRIMARY KEY, name TEXT, value INT)]
+      ]
+
+      assert {:ok, _} =
+               AshScylla.Migrator.run(
+                 scylla_nodes,
+                 statements,
+                 keyspace: ks
+               )
+
+      id = Ash.UUID.generate()
+
+      {:ok, _} =
+        Xandra.execute(
+          conn,
+          ~s[INSERT INTO #{ks}."#{table}" (id, name, value) VALUES (?, ?, ?)],
+          [{"uuid", id}, {"text", "flow_test"}, {"int", 42}]
+        )
+
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          ~s[SELECT name, value FROM #{ks}."#{table}" WHERE id = ?],
+          [{"uuid", id}]
+        )
+
+      rows = page.content || []
+      assert rows != []
+    end
+
+    test "multiple resources in same migration", %{
+      conn: conn,
+      keyspace: ks,
+      scylla_nodes: scylla_nodes
+    } do
+      table_a = "flow_multi_a"
+      table_b = "flow_multi_b"
+
+      statements = [
+        ~s[CREATE TABLE IF NOT EXISTS "#{table_a}" (id UUID PRIMARY KEY, label TEXT)],
+        ~s[CREATE TABLE IF NOT EXISTS "#{table_b}" (id UUID PRIMARY KEY, label TEXT)]
+      ]
+
+      assert {:ok, results} =
+               AshScylla.Migrator.run(
+                 scylla_nodes,
+                 statements,
+                 keyspace: ks
+               )
+
+      assert length(results) == 2
+
+      for table <- [table_a, table_b] do
         {:ok, page} =
           Xandra.execute(
             conn,
@@ -295,195 +462,7 @@ defmodule AshScylla.MigrationFlowIntegrationTest do
           )
 
         assert table in extract_column(page, "table_name"),
-               "Table #{table} should exist in keyspace #{ks}"
-
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            "SELECT index_name FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?",
-            [{"text", ks}, {"text", table}]
-          )
-
-        assert "idx_#{table}_email" in extract_column(page, "index_name"),
-               "Index should exist"
-
-        {:ok, _} =
-          Xandra.execute(
-            conn,
-            ~s[INSERT INTO #{ks}."#{table}" (id, name, email) VALUES (uuid(), 'test', 'test@example.com')]
-          )
-
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            ~s[SELECT * FROM #{ks}."#{table}" WHERE name = 'test' ALLOW FILTERING]
-          )
-
-        assert (page.content || []) != []
-      end
-    end
-
-    test "Migrator.run/3 auto-migrate via SchemaMigration.generate", %{
-      conn: conn,
-      keyspace: ks,
-      scylla_nodes: scylla_nodes
-    } do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table = "flow_auto_migrate"
-
-        resource =
-          build_flow_resource(table, ks, [
-            {:id, :uuid, [primary_key?: true]},
-            {:name, :string},
-            {:email, :string},
-            {:score, :integer}
-          ])
-
-        statements = AshScylla.DataLayer.SchemaMigration.generate(resource)
-
-        create_stmt = Enum.find(statements, &String.starts_with?(&1, "CREATE TABLE"))
-        assert create_stmt
-        assert create_stmt =~ ~s[CREATE TABLE IF NOT EXISTS "#{ks}"."#{table}"]
-
-        # Indexes (if any) should remain unqualified and rely on keyspace context.
-        Enum.each(statements, fn stmt ->
-          if String.starts_with?(stmt, "CREATE INDEX") do
-            refute stmt =~ ~s("#{ks}".),
-                   "CREATE INDEX should not contain keyspace prefix: #{stmt}"
-          end
-        end)
-
-        assert {:ok, _} =
-                 AshScylla.Migrator.run(
-                   scylla_nodes,
-                   statements,
-                   keyspace: ks
-                 )
-
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
-            [{"text", ks}, {"text", table}]
-          )
-
-        assert table in extract_column(page, "table_name")
-      end
-    end
-
-    test "SchemaMigration.generate renders CQL without keyspace prefix", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        resource =
-          build_flow_resource(
-            "flow_render_test",
-            test_keyspace(),
-            [
-              {:id, :uuid, [primary_key?: true]},
-              {:name, :string}
-            ],
-            indexes: [{nil, :name}]
-          )
-
-        statements = AshScylla.DataLayer.SchemaMigration.generate(resource)
-
-        create_stmt = Enum.find(statements, &String.starts_with?(&1, "CREATE TABLE"))
-        assert create_stmt
-
-        assert create_stmt =~
-                 ~s[CREATE TABLE IF NOT EXISTS "#{test_keyspace()}"."flow_render_test"]
-
-        index_stmt = Enum.find(statements, &String.starts_with?(&1, "CREATE INDEX"))
-        assert index_stmt
-
-        refute index_stmt =~ ~s("#{test_keyspace()}"),
-               "CREATE INDEX should not contain keyspace prefix: #{index_stmt}"
-
-        assert index_stmt =~ ~s[ON "flow_render_test"]
-      end
-    end
-
-    test "migrate then CRUD works", %{conn: conn, keyspace: ks, scylla_nodes: scylla_nodes} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table = "flow_crud_test"
-
-        statements = [
-          ~s[CREATE TABLE IF NOT EXISTS "#{table}" (id UUID PRIMARY KEY, name TEXT, value INT)]
-        ]
-
-        assert {:ok, _} =
-                 AshScylla.Migrator.run(
-                   scylla_nodes,
-                   statements,
-                   keyspace: ks
-                 )
-
-        id = Ash.UUID.generate()
-
-        {:ok, _} =
-          Xandra.execute(
-            conn,
-            ~s[INSERT INTO #{ks}."#{table}" (id, name, value) VALUES (?, ?, ?)],
-            [{"uuid", id}, {"text", "flow_test"}, {"int", 42}]
-          )
-
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            ~s[SELECT name, value FROM #{ks}."#{table}" WHERE id = ?],
-            [{"uuid", id}]
-          )
-
-        rows = page.content || []
-        assert rows != []
-      end
-    end
-
-    test "multiple resources in same migration", %{
-      conn: conn,
-      keyspace: ks,
-      scylla_nodes: scylla_nodes
-    } do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table_a = "flow_multi_a"
-        table_b = "flow_multi_b"
-
-        statements = [
-          ~s[CREATE TABLE IF NOT EXISTS "#{table_a}" (id UUID PRIMARY KEY, label TEXT)],
-          ~s[CREATE TABLE IF NOT EXISTS "#{table_b}" (id UUID PRIMARY KEY, label TEXT)]
-        ]
-
-        assert {:ok, results} =
-                 AshScylla.Migrator.run(
-                   scylla_nodes,
-                   statements,
-                   keyspace: ks
-                 )
-
-        assert length(results) == 2
-
-        for table <- [table_a, table_b] do
-          {:ok, page} =
-            Xandra.execute(
-              conn,
-              "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
-              [{"text", ks}, {"text", table}]
-            )
-
-          assert table in extract_column(page, "table_name"),
-                 "Table #{table} should exist"
-        end
+               "Table #{table} should exist"
       end
     end
 
@@ -492,49 +471,44 @@ defmodule AshScylla.MigrationFlowIntegrationTest do
       keyspace: ks,
       scylla_nodes: scylla_nodes
     } do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table = "flow_add_col"
+      table = "flow_add_col"
 
-        {:ok, _} =
-          Xandra.execute(
-            conn,
-            ~s[CREATE TABLE IF NOT EXISTS #{ks}."#{table}" (id UUID PRIMARY KEY, name TEXT)]
-          )
+      {:ok, _} =
+        Xandra.execute(
+          conn,
+          ~s[CREATE TABLE IF NOT EXISTS #{ks}."#{table}" (id UUID PRIMARY KEY, name TEXT)]
+        )
 
-        resource =
-          build_flow_resource(table, ks, [
-            {:id, :uuid, [primary_key?: true]},
-            {:name, :string},
-            {:email, :string}
-          ])
+      resource =
+        build_flow_resource(table, ks, [
+          {:id, :uuid, [primary_key?: true]},
+          {:name, :string},
+          {:email, :string}
+        ])
 
-        statements = AshScylla.DataLayer.SchemaMigration.diff(resource, AshScylla.TestRepo)
+      statements = AshScylla.DataLayer.SchemaMigration.diff(resource, AshScylla.TestRepo)
 
-        assert Enum.any?(statements, fn stmt ->
-                 stmt =~ ~s[ALTER TABLE "#{ks}"."#{table}" ADD "email"]
-               end),
-               "diff should generate ALTER TABLE ADD for the new column"
+      assert Enum.any?(statements, fn stmt ->
+               stmt =~ ~s[ALTER TABLE "#{ks}"."#{table}" ADD "email"]
+             end),
+             "diff should generate ALTER TABLE ADD for the new column"
 
-        assert {:ok, _} =
-                 AshScylla.Migrator.run(
-                   scylla_nodes,
-                   statements,
-                   keyspace: ks
-                 )
+      assert {:ok, _} =
+               AshScylla.Migrator.run(
+                 scylla_nodes,
+                 statements,
+                 keyspace: ks
+               )
 
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            "SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
-            [{"text", ks}, {"text", table}]
-          )
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          "SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+          [{"text", ks}, {"text", table}]
+        )
 
-        assert "email" in extract_column(page, "column_name"),
-               "email column should have been added"
-      end
+      assert "email" in extract_column(page, "column_name"),
+             "email column should have been added"
     end
 
     test "add index migration via SchemaMigration.diff", %{
@@ -542,96 +516,86 @@ defmodule AshScylla.MigrationFlowIntegrationTest do
       keyspace: ks,
       scylla_nodes: scylla_nodes
     } do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table = "flow_add_idx"
+      table = "flow_add_idx"
 
-        {:ok, _} =
-          Xandra.execute(
-            conn,
-            ~s[CREATE TABLE IF NOT EXISTS #{ks}."#{table}" (id UUID PRIMARY KEY, name TEXT, email TEXT, status TEXT)]
-          )
+      {:ok, _} =
+        Xandra.execute(
+          conn,
+          ~s[CREATE TABLE IF NOT EXISTS #{ks}."#{table}" (id UUID PRIMARY KEY, name TEXT, email TEXT, status TEXT)]
+        )
 
-        resource =
-          build_flow_resource(
-            table,
-            ks,
-            [
-              {:id, :uuid, [primary_key?: true]},
-              {:name, :string},
-              {:email, :string},
-              {:status, :string}
-            ],
-            indexes: [{nil, :email}, {"idx_custom_status", :status}]
-          )
+      resource =
+        build_flow_resource(
+          table,
+          ks,
+          [
+            {:id, :uuid, [primary_key?: true]},
+            {:name, :string},
+            {:email, :string},
+            {:status, :string}
+          ],
+          indexes: [{nil, :email}, {"idx_custom_status", :status}]
+        )
 
-        statements = AshScylla.DataLayer.SchemaMigration.diff(resource, AshScylla.TestRepo)
+      statements = AshScylla.DataLayer.SchemaMigration.diff(resource, AshScylla.TestRepo)
 
-        assert Enum.any?(statements, fn stmt ->
-                 stmt =~ ~s[CREATE INDEX IF NOT EXISTS] and stmt =~ ~s[ON "#{table}"]
-               end),
-               "diff should generate CREATE INDEX"
+      assert Enum.any?(statements, fn stmt ->
+               stmt =~ ~s[CREATE INDEX IF NOT EXISTS] and stmt =~ ~s[ON "#{table}"]
+             end),
+             "diff should generate CREATE INDEX"
 
-        refute Enum.any?(statements, fn stmt ->
-                 stmt =~ ~s("#{ks}".)
-               end),
-               "Statements should not contain keyspace prefix"
+      refute Enum.any?(statements, fn stmt ->
+               stmt =~ ~s("#{ks}".)
+             end),
+             "Statements should not contain keyspace prefix"
 
-        assert {:ok, _} =
-                 AshScylla.Migrator.run(
-                   scylla_nodes,
-                   statements,
-                   keyspace: ks
-                 )
+      assert {:ok, _} =
+               AshScylla.Migrator.run(
+                 scylla_nodes,
+                 statements,
+                 keyspace: ks
+               )
 
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            "SELECT index_name FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?",
-            [{"text", ks}, {"text", table}]
-          )
+      {:ok, page} =
+        Xandra.execute(
+          conn,
+          "SELECT index_name FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?",
+          [{"text", ks}, {"text", table}]
+        )
 
-        index_names = extract_column(page, "index_name")
-        assert "idx_#{table}_email" in index_names
-        assert "idx_custom_status_status" in index_names
-      end
+      index_names = extract_column(page, "index_name")
+      assert "idx_#{table}_email" in index_names
+      assert "idx_custom_status_status" in index_names
     end
 
     test "plan and migrate produce consistent results", %{conn: conn, keyspace: ks} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-        :ok
-      else
-        table = "flow_plan_test"
+      table = "flow_plan_test"
 
-        {:ok, _} =
-          Xandra.execute(
-            conn,
-            ~s[CREATE TABLE IF NOT EXISTS #{ks}."#{table}" (id UUID PRIMARY KEY, name TEXT)]
-          )
+      {:ok, _} =
+        Xandra.execute(
+          conn,
+          ~s[CREATE TABLE IF NOT EXISTS #{ks}."#{table}" (id UUID PRIMARY KEY, name TEXT)]
+        )
 
-        resource =
-          build_flow_resource(table, ks, [
-            {:id, :uuid, [primary_key?: true]},
-            {:name, :string},
-            {:email, :string}
-          ])
+      resource =
+        build_flow_resource(table, ks, [
+          {:id, :uuid, [primary_key?: true]},
+          {:name, :string},
+          {:email, :string}
+        ])
 
-        {:ok, plan_statements} =
-          AshScylla.DataLayer.SchemaMigration.plan(resource, AshScylla.TestRepo)
+      {:ok, plan_statements} =
+        AshScylla.DataLayer.SchemaMigration.plan(resource, AshScylla.TestRepo)
 
-        assert plan_statements != []
-        assert Enum.any?(plan_statements, &String.contains?(&1, ~s[ADD "email"]))
+      assert plan_statements != []
+      assert Enum.any?(plan_statements, &String.contains?(&1, ~s[ADD "email"]))
 
-        assert {:ok, _} =
-                 AshScylla.DataLayer.SchemaMigration.migrate(
-                   resource,
-                   AshScylla.TestRepo,
-                   keyspace: ks
-                 )
-      end
+      assert {:ok, _} =
+               AshScylla.DataLayer.SchemaMigration.migrate(
+                 resource,
+                 AshScylla.TestRepo,
+                 keyspace: ks
+               )
     end
   end
 
@@ -659,7 +623,14 @@ defmodule AshScylla.MigrationFlowIntegrationTest do
           end
         end
 
-        AshScylla.Connection.stop(AshScylla.TestRepo)
+        # The connection may already be gone — stopping it is best effort.
+        try do
+          AshScylla.Connection.stop(AshScylla.TestRepo)
+        catch
+          :exit, _reason -> :ok
+        rescue
+          _error -> :ok
+        end
       end)
     end
 

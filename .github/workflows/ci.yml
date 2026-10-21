@@ -49,7 +49,100 @@ jobs:
         run: mix credo --strict
 
       - name: Run tests (unit only)
-        run: mix test --exclude integration
+        run: mix test.unit
+
+  integration:
+    name: Integration tests (ScyllaDB)
+    runs-on: ubuntu-latest
+
+    services:
+      scylla:
+        image: scylladb/scylla:5.4
+        ports:
+          - 9042:9042
+        options: >-
+          --health-cmd "cqlsh -e 'SELECT now() FROM system.local'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 30
+          --memory 1G
+
+    env:
+      SCYLLA_DIRECT: "true"
+      SCYLLA_HOST: 127.0.0.1
+      SCYLLA_PORT: "9042"
+      # A database-backed test that cannot reach the database must fail the
+      # build rather than be skipped, so a broken service is never mistaken
+      # for a green suite.
+      ASH_SCYLLA_REQUIRE_DATABASE: "1"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.19"
+          otp-version: "27"
+
+      - name: Cache deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-
+
+      - name: Install dependencies
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
+
+      - name: Run tests (against ScyllaDB)
+        run: mix test.integration.required
+
+  compile-warnings:
+    name: Compile Warnings
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Elixir 1.20's type system reports unreachable clauses and redundant
+      # conditionals that older versions do not, so the gate runs where those
+      # defects are visible. The test matrix continues to cover the versions
+      # the library supports.
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.20"
+          otp-version: "27"
+
+      - name: Cache deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-
+
+      - name: Install dependencies
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
+
+      # The library's own sources are compiled in the dev environment, which
+      # compiles `lib` only. A warning anywhere in them fails the build.
+      - name: Compile without warnings
+        run: mix compile --force --warnings-as-errors
 
   dialyzer:
     name: Dialyzer

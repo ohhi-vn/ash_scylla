@@ -19,15 +19,15 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
 
   alias AshScylla.MigrationGenerator
 
-  @test_tmp_dir "tmp/test_migrations"
-
   setup do
-    # Clean up test directories before each test
-    File.rm_rf!(@test_tmp_dir)
-    File.mkdir_p!(@test_tmp_dir)
-    on_exit(fn -> File.rm_rf!(@test_tmp_dir) end)
+    # Each test gets its own scratch directory. The tests in this module run
+    # concurrently (`async: true`), so a shared directory would let one test's
+    # cleanup wipe another's output mid-run.
+    tmp_dir()
     :ok
   end
+
+  defp tmp_dir, do: AshScylla.Test.TmpDir.root()
 
   describe "MigrationGenerator struct" do
     test "has default values" do
@@ -56,8 +56,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
           MigrationGenerator.generate(
             dry_run: true,
             dev: true,
-            snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-            migration_path: Path.join(@test_tmp_dir, "migrations"),
+            snapshot_path: Path.join(tmp_dir(), "snapshots"),
+            migration_path: Path.join(tmp_dir(), "migrations"),
             domains: [AshScylla.TestDomain]
           )
         end)
@@ -82,8 +82,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
       assert output =~ "Snapshot:"
 
       # Should NOT create any files on disk
-      refute File.exists?(Path.join(@test_tmp_dir, "migrations"))
-      refute File.exists?(Path.join(@test_tmp_dir, "snapshots"))
+      refute File.exists?(Path.join(tmp_dir(), "migrations"))
+      refute File.exists?(Path.join(tmp_dir(), "snapshots"))
     end
 
     test "does not create files on disk when dry_run is true" do
@@ -91,14 +91,14 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
         MigrationGenerator.generate(
           dry_run: true,
           dev: true,
-          snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-          migration_path: Path.join(@test_tmp_dir, "migrations"),
+          snapshot_path: Path.join(tmp_dir(), "snapshots"),
+          migration_path: Path.join(tmp_dir(), "migrations"),
           domains: [AshScylla.TestDomain]
         )
       end)
 
-      refute File.exists?(Path.join(@test_tmp_dir, "migrations"))
-      refute File.exists?(Path.join(@test_tmp_dir, "snapshots"))
+      refute File.exists?(Path.join(tmp_dir(), "migrations"))
+      refute File.exists?(Path.join(tmp_dir(), "snapshots"))
     end
 
     test "prints each migration script with its filename header" do
@@ -107,8 +107,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
           MigrationGenerator.generate(
             dry_run: true,
             dev: true,
-            snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-            migration_path: Path.join(@test_tmp_dir, "migrations"),
+            snapshot_path: Path.join(tmp_dir(), "snapshots"),
+            migration_path: Path.join(tmp_dir(), "migrations"),
             domains: [AshScylla.TestDomain]
           )
         end)
@@ -129,8 +129,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
           MigrationGenerator.generate(
             dry_run: true,
             dev: true,
-            snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-            migration_path: Path.join(@test_tmp_dir, "migrations"),
+            snapshot_path: Path.join(tmp_dir(), "snapshots"),
+            migration_path: Path.join(tmp_dir(), "migrations"),
             domains: [AshScylla.TestDomain]
           )
         end)
@@ -156,8 +156,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
           MigrationGenerator.generate(
             dry_run: true,
             dev: true,
-            snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-            migration_path: Path.join(@test_tmp_dir, "migrations"),
+            snapshot_path: Path.join(tmp_dir(), "snapshots"),
+            migration_path: Path.join(tmp_dir(), "migrations"),
             domains: [AshScylla.TestDomain]
           )
         end)
@@ -176,7 +176,34 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
 
   describe "timestamp generation" do
     test "produces 14-digit timestamp" do
-      assert true
+      capture_io(fn ->
+        MigrationGenerator.generate(
+          dev: true,
+          snapshot_path: Path.join(tmp_dir(), "snapshots"),
+          migration_path: Path.join(tmp_dir(), "migrations"),
+          domains: [AshScylla.TestDomain]
+        )
+      end)
+
+      migration_files =
+        tmp_dir()
+        |> Path.join("migrations")
+        |> File.ls!()
+        |> Enum.filter(&(Path.extname(&1) == ".exs"))
+        # On filesystems without native extended-attribute support (exFAT,
+        # SMB, network mounts) macOS writes an AppleDouble companion file
+        # (`._<name>`) next to every file it creates. Those are not migrations.
+        |> Enum.reject(&String.starts_with?(Path.basename(&1), "."))
+
+      assert migration_files != []
+
+      for file <- migration_files do
+        assert [timestamp | _rest] = String.split(file, "_")
+
+        # YYYYMMDDHHMMSS
+        assert String.length(timestamp) == 14
+        assert timestamp =~ ~r/^\d{14}$/
+      end
     end
   end
 
@@ -185,21 +212,21 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
       capture_io(fn ->
         MigrationGenerator.generate(
           dev: true,
-          snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-          migration_path: Path.join(@test_tmp_dir, "migrations"),
+          snapshot_path: Path.join(tmp_dir(), "snapshots"),
+          migration_path: Path.join(tmp_dir(), "migrations"),
           domains: [AshScylla.TestDomain]
         )
       end)
 
-      snapshot_dir = Path.join(@test_tmp_dir, "snapshots/test_repo")
+      snapshot_dir = Path.join(tmp_dir(), "snapshots/test_repo")
       snapshot_files_after_first_run = list_snapshot_files(snapshot_dir)
       assert snapshot_files_after_first_run != []
 
       capture_io(fn ->
         MigrationGenerator.generate(
           dev: true,
-          snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-          migration_path: Path.join(@test_tmp_dir, "migrations"),
+          snapshot_path: Path.join(tmp_dir(), "snapshots"),
+          migration_path: Path.join(tmp_dir(), "migrations"),
           domains: [AshScylla.TestDomain]
         )
       end)
@@ -212,8 +239,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
       capture_io(fn ->
         MigrationGenerator.generate(
           dev: true,
-          snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-          migration_path: Path.join(@test_tmp_dir, "migrations"),
+          snapshot_path: Path.join(tmp_dir(), "snapshots"),
+          migration_path: Path.join(tmp_dir(), "migrations"),
           domains: [AshScylla.TestDomain]
         )
       end)
@@ -222,8 +249,8 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
         capture_io(fn ->
           MigrationGenerator.generate(
             dev: true,
-            snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-            migration_path: Path.join(@test_tmp_dir, "migrations"),
+            snapshot_path: Path.join(tmp_dir(), "snapshots"),
+            migration_path: Path.join(tmp_dir(), "migrations"),
             domains: [AshScylla.TestDomain]
           )
         end)
@@ -236,15 +263,15 @@ defmodule Mix.Tasks.AshScylla.GenerateMigrationsTest do
         capture_io(fn ->
           MigrationGenerator.generate(
             dev: true,
-            snapshot_path: Path.join(@test_tmp_dir, "snapshots"),
-            migration_path: Path.join(@test_tmp_dir, "migrations"),
+            snapshot_path: Path.join(tmp_dir(), "snapshots"),
+            migration_path: Path.join(tmp_dir(), "migrations"),
             domains: [AshScylla.TestDomain]
           )
         end)
 
       refute output =~ "No changes detected"
 
-      snapshot_dir = Path.join(@test_tmp_dir, "snapshots/test_repo")
+      snapshot_dir = Path.join(tmp_dir(), "snapshots/test_repo")
       snapshot_files = list_snapshot_files(snapshot_dir)
       assert snapshot_files != []
     end

@@ -115,11 +115,12 @@ defmodule AshScylla.Repo do
 
       Unlike `query/3`, which returns a single `%Xandra.Page{}` (large result
       sets are truncated at one page), `query_all/3` follows every page and
-      returns `{:ok, %{rows: rows}}` with the complete result set.
+      returns `{:ok, %{rows: rows, columns: columns}}` with the complete
+      result set.
       """
       @impl AshScylla.Repo
       @spec query_all(String.t(), list(), keyword()) ::
-              {:ok, %{rows: list()}} | {:error, term()}
+              {:ok, %{rows: list(), columns: list() | nil}} | {:error, term()}
       def query_all(cql, params, opts \\ []) do
         AshScylla.Connection.query_all(__MODULE__, cql, params, opts)
       end
@@ -279,7 +280,7 @@ defmodule AshScylla.Repo do
   @callback query(String.t(), list(), keyword()) :: {:ok, term()} | {:error, term()}
   @callback query!(String.t(), list(), keyword()) :: term() | no_return()
   @callback query_all(String.t(), list(), keyword()) ::
-              {:ok, %{rows: list()}} | {:error, term()}
+              {:ok, %{rows: list(), columns: list() | nil}} | {:error, term()}
   @callback prepare(String.t(), keyword()) :: {:ok, Xandra.Prepared.t()} | {:error, term()}
   @callback prepare!(String.t(), keyword()) :: Xandra.Prepared.t() | no_return()
   @callback create_keyspace(String.t() | nil, keyword()) :: {:ok, term()} | {:error, term()}

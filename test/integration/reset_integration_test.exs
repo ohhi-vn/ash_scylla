@@ -16,10 +16,13 @@ defmodule AshScylla.ResetIntegrationTest do
 
   require Logger
 
-  alias AshScylla.TestRepo
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defp direct_connect?, do: System.get_env("SCYLLA_DIRECT") != nil
 
   defp direct_host do
@@ -148,12 +151,7 @@ defmodule AshScylla.ResetIntegrationTest do
   # Runs the test body only when a live ScyllaDB connection is available,
   # skipping (with a warning) otherwise.
   defp with_scylla(conn, fun) do
-    if is_nil(conn) do
-      Logger.warning("No ScyllaDB connection available — skipping reset integration test")
-      :ok
-    else
-      fun.(conn)
-    end
+    fun.(conn)
   end
 
   setup_all do
@@ -165,7 +163,7 @@ defmodule AshScylla.ResetIntegrationTest do
       case AshScylla.Connection.start_link(
              name: AshScylla.TestRepo,
              nodes: ["#{host}:#{port}"],
-             keyspace: "ash_scylla_test",
+             keyspace: "ash_scylla_reset_test",
              connect_timeout: 15_000
            ) do
         {:ok, _} -> :ok
@@ -189,7 +187,7 @@ defmodule AshScylla.ResetIntegrationTest do
               case AshScylla.Connection.start_link(
                      name: AshScylla.TestRepo,
                      nodes: ["#{host}:#{port}"],
-                     keyspace: "ash_scylla_test",
+                     keyspace: "ash_scylla_reset_test",
                      connect_timeout: 15_000
                    ) do
                 {:ok, _} -> :ok
@@ -215,7 +213,7 @@ defmodule AshScylla.ResetIntegrationTest do
   # from a known, isolated baseline (no leakage between cases).
   setup %{conn: conn} do
     if conn do
-      keyspace = "ash_scylla_test"
+      keyspace = "ash_scylla_reset_test"
       override = "ash_scylla_reset_override"
 
       drop_keyspace_direct(conn, keyspace)
@@ -253,7 +251,7 @@ defmodule AshScylla.ResetIntegrationTest do
     @tag :integration
     test "drops keyspace and data, then recreates it", %{conn: conn, host: host, port: port} do
       with_scylla(conn, fn conn ->
-        keyspace = "ash_scylla_test"
+        keyspace = "ash_scylla_reset_test"
 
         # Sanity: data exists before reset.
         assert keyspace_exists?(conn, keyspace)
@@ -312,7 +310,7 @@ defmodule AshScylla.ResetIntegrationTest do
     @tag :integration
     test "reset with --dry-run does not drop the keyspace", %{conn: conn} do
       with_scylla(conn, fn conn ->
-        keyspace = "ash_scylla_test"
+        keyspace = "ash_scylla_reset_test"
         assert keyspace_exists?(conn, keyspace)
 
         output =

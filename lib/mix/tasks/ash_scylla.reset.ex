@@ -59,6 +59,7 @@ defmodule Mix.Tasks.AshScylla.Reset do
       # we retry the entire cycle.
       release_keyspace_sessions(repo)
       drop_and_recreate_keyspace(repo, keyspace, opts)
+      ensure_resource_keyspaces_exist(repo, opts)
       ensure_repo_connected(repo)
       run_migrate(opts)
     end
@@ -354,6 +355,60 @@ defmodule Mix.Tasks.AshScylla.Reset do
 
     Mix.shell().info("Creating keyspace #{inspect(keyspace)}...")
     create_keyspace_with_retry(repo, keyspace, query)
+  end
+
+  # Ensures every keyspace the application's resources declare exists.
+  #
+  # The migration step that follows a reset migrates each resource into the
+  # keyspace that resource declares. In an application with several domains
+  # those keyspaces are separate, and a statement targeting a keyspace that
+  # does not exist fails with "Can't find a keyspace ...". The keyspaces that
+  # are not being reset are therefore created (if missing) rather than
+  # dropped — only the keyspace being reset is reset.
+  defp ensure_resource_keyspaces_exist(repo, opts) do
+    target = Keyword.get(opts, :keyspace) || repo.keyspace()
+
+    resource_keyspaces()
+    |> Enum.reject(&(target == &1))
+    |> Enum.each(fn keyspace ->
+      Mix.shell().info("Ensuring keyspace #{inspect(keyspace)} exists...")
+      create_keyspace_if_missing(repo, keyspace, opts)
+    end)
+  end
+
+  defp resource_keyspaces do
+    AshScylla.MixHelpers.find_all_resources()
+    |> Enum.map(&AshScylla.Migration.keyspace/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+  end
+
+  defp create_keyspace_if_missing(repo, keyspace, opts) do
+    replication = repo.build_replication_clause(opts)
+    quoted_keyspace = AshScylla.Identifier.quote_name(keyspace)
+
+    query = """
+    CREATE KEYSPACE IF NOT EXISTS #{quoted_keyspace}
+    WITH REPLICATION = #{replication}
+    """
+
+    temp_name = :"#{inspect(repo)}_ensure_ks_#{:erlang.unique_integer([:positive])}"
+
+    case AshScylla.Connection.start_link(name: temp_name, nodes: resolve_nodes(repo)) do
+      {:ok, _} ->
+        result =
+          AshScylla.Connection.query(temp_name, query, [], consistency: :quorum)
+
+        AshScylla.Connection.stop(temp_name)
+
+        case result do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp create_keyspace_with_retry(repo, keyspace, query, retries \\ 30) do

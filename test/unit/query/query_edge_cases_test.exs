@@ -173,11 +173,12 @@ defmodule AshScylla.EdgeCasesTest do
       end
     end
 
-    test "unknown operator falls back to =" do
+    test "unknown operator is rejected rather than turned into an equality test" do
       filter = %{operator: :xyz, left: %{name: "f"}, right: %{value: "v"}}
-      {cql, params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
-      assert cql == "f = ?"
-      assert params == ["v"]
+
+      assert_raise AshScylla.Error, ~r/cannot be expressed in CQL/, fn ->
+        QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      end
     end
 
     test ":not_eq" do
@@ -337,11 +338,12 @@ defmodule AshScylla.EdgeCasesTest do
       assert params == ["%elixir%"]
     end
 
-    test "raw value with unknown operator falls back to =" do
+    test "raw value with an unknown operator is rejected" do
       filter = %{operator: :custom_op, left: %{name: "field"}, right: "val"}
-      {cql, params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
-      assert cql == "field = ?"
-      assert params == ["val"]
+
+      assert_raise AshScylla.Error, ~r/cannot be expressed in CQL/, fn ->
+        QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      end
     end
   end
 
@@ -1235,7 +1237,6 @@ defmodule AshScylla.EdgeCasesTest do
         :filter,
         :limit,
         :select,
-        :multitenancy,
         :bulk_create,
         :keyset,
         :upsert,

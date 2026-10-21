@@ -23,9 +23,13 @@ defmodule AshScylla.DataLayer.PipelineTest do
   alias AshScylla.DataLayer.QueryBuilder
   alias AshScylla.ScyllaContainer, warn: false
   alias AshScylla.TestRepo
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   # ── Container config ────────────────────────────────────────────────────────
 
   defp scylla_container_config do
@@ -140,6 +144,14 @@ defmodule AshScylla.DataLayer.PipelineTest do
     end
   end
 
+  # Drops the tables this file owns. The keyspace itself is shared with the
+  # test-support resources, so it is left in place.
+  defp drop_pipeline_tables(conn) do
+    for table <- ["users", "test_users"] do
+      Xandra.execute(conn, "DROP TABLE IF EXISTS ash_scylla_test.#{table}")
+    end
+  end
+
   defp ensure_pipeline_schema(conn) do
     case wait_for_cql(conn, 15) do
       :ok ->
@@ -153,6 +165,19 @@ defmodule AshScylla.DataLayer.PipelineTest do
           Xandra.execute(
             conn,
             "CREATE TABLE IF NOT EXISTS ash_scylla_test.users (id UUID PRIMARY KEY, name TEXT, email TEXT, age INT, status TEXT, created_at TIMESTAMP)"
+          )
+
+        # `AshScylla.TestResourceWithIndexes` maps to the `test_users` table.
+        {:ok, _} =
+          Xandra.execute(
+            conn,
+            "CREATE TABLE IF NOT EXISTS ash_scylla_test.test_users (id UUID PRIMARY KEY, name TEXT, email TEXT, age INT, status TEXT, created_at TIMESTAMP)"
+          )
+
+        {:ok, _} =
+          Xandra.execute(
+            conn,
+            "CREATE INDEX IF NOT EXISTS idx_test_users_email ON ash_scylla_test.test_users (email)"
           )
 
       {:error, reason} ->
@@ -172,13 +197,17 @@ defmodule AshScylla.DataLayer.PipelineTest do
         port = direct_port()
         conn = connect_with_retry(host, port, 30)
 
-        # Drop the keyspace first so a stale schema from a previous run
+        # Drop the *tables* first so a stale schema from a previous run
         # (e.g. a `users` table without the `email` column) doesn't linger.
         # CREATE KEYSPACE/TABLE IF NOT EXISTS are no-ops when the objects
         # already exist, which would otherwise leave us with an incompatible
         # schema and cause `CREATE INDEX` to fail with
         # "No column definition found for column email".
-        Xandra.execute!(conn, "DROP KEYSPACE IF EXISTS ash_scylla_test")
+        #
+        # Only the tables are dropped, never the keyspace: `ash_scylla_test`
+        # is shared with the test-support resources and with other test
+        # files, and dropping it would take their tables away mid-run.
+        drop_pipeline_tables(conn)
 
         Xandra.execute!(
           conn,
@@ -215,7 +244,7 @@ defmodule AshScylla.DataLayer.PipelineTest do
                 port = ScyllaContainer.port(container)
                 conn = connect_with_retry(host, port, 60)
 
-                Xandra.execute!(conn, "DROP KEYSPACE IF EXISTS ash_scylla_test")
+                drop_pipeline_tables(conn)
 
                 Xandra.execute!(
                   conn,
@@ -293,7 +322,11 @@ defmodule AshScylla.DataLayer.PipelineTest do
       query = DataLayer.resource_to_query(AshScylla.TestResourceWithIndexes, nil)
       assert %AshScylla.Query{} = query
       assert query.resource == AshScylla.TestResourceWithIndexes
-      assert query.table == "test_users"
+
+      # The table is keyspace-qualified: `resource_to_query/2` resolves the
+      # resource's `scylla { keyspace }` and qualifies the table with it so
+      # the statement does not depend on the session's current keyspace.
+      assert query.table == "ash_scylla_test.test_users"
     end
 
     test "builds query struct with repo from DSL" do
@@ -586,9 +619,56 @@ defmodule AshScylla.DataLayer.PipelineTest do
   end
 
   describe "full pipeline test" do
-    @tag :skip
-    test "integration: DSL → DataLayer → QueryBuilder → Xandra → ScyllaDB" do
-      assert true
+    test "integration: DSL → DataLayer → QueryBuilder → Xandra → ScyllaDB", context do
+      conn = Map.get(context, :conn)
+
+      id = uid()
+
+      # 1. DSL → DataLayer: the resource's `scylla` block supplies the table
+      #    and the keyspace it lives in.
+      query = DataLayer.resource_to_query(AshScylla.TestResourceWithIndexes, nil)
+      assert query.table == "ash_scylla_test.test_users"
+
+      # 2. DataLayer → QueryBuilder: a filter on an indexed column becomes a
+      #    parameterised WHERE clause.
+      {:ok, {cql, params}} =
+        QueryBuilder.build_optimized_query(%{
+          query
+          | filters: [
+              %{left: %{name: :email}, operator: :eq, right: %{value: "pipeline@example.com"}}
+            ]
+        })
+
+      assert cql =~ "SELECT"
+      assert cql =~ "FROM ash_scylla_test.test_users"
+      assert cql =~ "WHERE"
+      assert cql =~ "email = ?"
+      refute cql =~ "pipeline@example.com", "value must be bound, not inlined"
+
+      # 3. QueryBuilder → Xandra → ScyllaDB: insert then read back.
+      {:ok, uuid_bin} = AshScylla.DataLayer.Types.uuid_string_to_binary(id)
+
+      Xandra.execute!(
+        conn,
+        "INSERT INTO ash_scylla_test.test_users (id, name, email, age, status) VALUES (?, ?, ?, ?, ?)",
+        [
+          {"uuid", uuid_bin},
+          {"text", "Pipeline User"},
+          {"text", "pipeline@example.com"},
+          {"int", 33},
+          {"text", "active"}
+        ]
+      )
+
+      # The QueryBuilder emits raw values; the connection layer is what
+      # annotates them with their CQL types before they reach Xandra.
+      {:ok, %Xandra.Page{content: content}} =
+        Xandra.execute(conn, cql, AshScylla.Connection.typed_params(params))
+
+      # A simple (unprepared) query returns positional rows.
+      assert [row] = content
+      assert "pipeline@example.com" in row
+      assert "Pipeline User" in row
     end
   end
 end

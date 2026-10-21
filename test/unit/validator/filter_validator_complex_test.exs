@@ -273,33 +273,6 @@ defmodule AshScylla.FilterValidatorComplexTest do
   end
 
   # ---------------------------------------------------------------------------
-  # validate_relationship_filters/2
-  # ---------------------------------------------------------------------------
-
-  describe "validate_relationship_filters/2" do
-    test "accepts empty filter list" do
-      assert :ok = FilterValidator.validate_relationship_filters(UserResource, [])
-    end
-
-    test "accepts filter with no recognizable path" do
-      # Filters with no :path key and no recognizable left/right names
-      # fall through to the catch-all
-      assert :ok =
-               FilterValidator.validate_relationship_filters(UserResource, [
-                 %{op: :and, left: :something, right: :other}
-               ])
-    end
-
-    test "rejects filter with unknown relationship" do
-      assert_raise AshScylla.Error, ~r/relationship.*not defined/, fn ->
-        FilterValidator.validate_relationship_filters(UserResource, [
-          %{path: [:nonexistent, :name], op: :eq, value: "Alice"}
-        ])
-      end
-    end
-  end
-
-  # ---------------------------------------------------------------------------
   # validate_exists_filters/2
   # ---------------------------------------------------------------------------
 

@@ -65,7 +65,15 @@ defmodule AshScylla.DataLayer.Types do
     :utc_datetime_usec => "TIMESTAMP",
     :naive_datetime => "TIMESTAMP",
     :naive_datetime_usec => "TIMESTAMP",
-    :decimal => "DECIMAL"
+    :decimal => "DECIMAL",
+    # Types whose storage is a UUID / TIME / TEXT but whose Ash name differs
+    # from the CQL type. These have to be listed explicitly: a type that is
+    # declared as one CQL type but bound as another is rejected by the server
+    # with a marshalling error.
+    :uuid_v7 => "UUID",
+    :time_usec => "TIME",
+    :ci_string => "TEXT",
+    :atom => "TEXT"
   }
 
   @doc false
@@ -131,6 +139,38 @@ defmodule AshScylla.DataLayer.Types do
   """
   @spec valid_cql_types() :: [atom()]
   def valid_cql_types, do: Map.keys(@cql_type_mapping)
+
+  @doc """
+  Returns the CQL type used to type a *bound parameter* for the given Ash
+  type.
+
+  This is the lowercase counterpart of `ash_type_to_cql_type/2`. The two
+  describe the same mapping — the DDL uses the uppercase spelling, the
+  parameter binding the lowercase one — so a type that maps one way in the
+  schema and another way in the binding is a bug that surfaces as a server
+  side marshalling error.
+
+  `AshScylla.DataLayer.TypeMapEquivalenceTest` pins the two together.
+
+  ## Examples
+
+      iex> AshScylla.DataLayer.Types.ash_type_to_cql(:uuid)
+      "uuid"
+
+      iex> AshScylla.DataLayer.Types.ash_type_to_cql(:integer)
+      "bigint"
+
+      iex> AshScylla.DataLayer.Types.ash_type_to_cql({:array, :string})
+      "list<text>"
+  """
+  @spec ash_type_to_cql(atom() | tuple()) :: String.t()
+  def ash_type_to_cql(:udt), do: "text"
+
+  def ash_type_to_cql(type) do
+    type
+    |> ash_type_to_cql_type([])
+    |> String.downcase()
+  end
 
   @doc """
   Converts an Ash type (atom or tuple) to its CQL type string representation.
@@ -200,6 +240,9 @@ defmodule AshScylla.DataLayer.Types do
               "MAP<#{key}, #{val}>"
 
             :array ->
+              "LIST<#{Keyword.get(opts, :element_type, "TEXT")}>"
+
+            :list ->
               "LIST<#{Keyword.get(opts, :element_type, "TEXT")}>"
 
             :set ->
@@ -304,12 +347,13 @@ defmodule AshScylla.DataLayer.Types do
   def uuid_string_to_binary(uuid) when is_binary(uuid) do
     case String.split(uuid, "-") do
       [a, b, c, d, e] when byte_size(uuid) == 36 ->
-        hex = a <> b <> c <> d <> e
+        decode_uuid_hex(a <> b <> c <> d <> e)
 
-        case Base.decode16(hex, case: :mixed) do
-          {:ok, <<_::16-binary>> = bin} -> {:ok, bin}
-          _ -> :error
-        end
+      # Ash's UUID type casts an input to the undashed 32-character hex form,
+      # so a value that came back from `Ash.Type.cast_input/3` is in that
+      # shape rather than the dashed one.
+      [_] when byte_size(uuid) == 32 ->
+        decode_uuid_hex(uuid)
 
       _ ->
         :error
@@ -317,6 +361,13 @@ defmodule AshScylla.DataLayer.Types do
   end
 
   def uuid_string_to_binary(_), do: :error
+
+  defp decode_uuid_hex(hex) do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, <<_::16-binary>> = bin} -> {:ok, bin}
+      _ -> :error
+    end
+  end
 
   @doc """
   Converts a 16-byte UUID binary from Xandra/ScyllaDB back to a

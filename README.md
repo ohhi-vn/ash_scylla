@@ -23,7 +23,7 @@
 
 AshScylla enables you to use **ScyllaDB** or **Apache Cassandra** as a persistence layer for your [Ash Framework](https://ash-hq.org/) resources. It implements the `Ash.DataLayer` behaviour using [Xandra](https://github.com/whatyouhide/xandra) (a native Elixir CQL driver) to communicate via CQL (Cassandra Query Language).
 
-Current version: **1.7.2**
+Current version: **1.12.0**
 
 ### Key Benefits
 
@@ -49,7 +49,7 @@ Add `ash_scylla` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ash_scylla, "~> 1.7"}
+    {:ash_scylla, "~> 1.12"}
   ]
 end
 ```
@@ -151,10 +151,10 @@ For a complete step-by-step guide, see the **[Usage Guide](guides/USAGE_GUIDE.md
 | Destroy | ✅ | Delete records |
 | Filter | ✅ | Powerful filter syntax with CQL WHERE conversion |
 | Sort | ✅ | ORDER BY on clustering columns (within partition) |
-| Keyset pagination | ✅ | Token-based pagination via paging_state (default mode) |
+| Keyset pagination | ✅ | A cursor identifies a row; the page that follows it holds exactly the rows on the other side of it |
 | Limit | ✅ | LIMIT is natively supported |
 | Select | ✅ | Select specific fields |
-| Multitenancy | ✅ | Keyspace-based multitenancy |
+| Multitenancy | ✅ | Tenant isolation by an attribute of the row, by the keyspace of the statement, or through the execution context |
 | Bulk Create | ✅ | Batch INSERT operations |
 | Upsert | ✅ | INSERT with lightweight transactions (LWT) |
 | Update Query | ✅ | Bulk update via filtered queries |
@@ -164,7 +164,7 @@ For a complete step-by-step guide, see the **[Usage Guide](guides/USAGE_GUIDE.md
 | Aggregate (count) | ✅ | Per-partition COUNT |
 | Aggregate (sum/avg/min/max) | ✅ | SUM, AVG, MIN, MAX aggregates |
 | Query aggregates | ✅ | `Ash.count/2`, `Ash.sum/2`, etc. on queries |
-| Relationship aggregates | ✅ | `aggregates do` blocks with `belongs_to` relationships |
+| Relationship aggregates | ✅ | `aggregates do` blocks, computed with a single grouped statement over the related table |
 
 ### ScyllaDB-Specific Features
 
@@ -175,7 +175,7 @@ For a complete step-by-step guide, see the **[Usage Guide](guides/USAGE_GUIDE.md
 | **Secondary Indexes** | Query non-primary key columns efficiently |
 | **Materialized Views** | Alternative query patterns with automatic view maintenance |
 | **Batch Operations** | BATCH INSERT/UPDATE/DELETE, including async partition-aware batching |
-| **Token-Based Pagination** | Efficient pagination via Xandra's native paging_state |
+| **Keyset Pagination** | A cursor identifies a row; the page that follows it holds exactly the rows on the other side of it |
 | **Lightweight Transactions** | `IF NOT EXISTS` on create, `IF` clauses on update |
 | **Compression** | Application-level compression (LZ4, Snappy, Deflate, Zstd) |
 | **User Defined Types** | Full UDT encoding/decoding and CQL generation |
@@ -217,6 +217,66 @@ defmodule MyApp.User do
 end
 ```
 
+### The Physical Key Layout
+
+A table whose primary key is a single column has no clustering column, so
+ScyllaDB cannot order its rows. Declare the partition key and the clustering
+key of a table explicitly when a resource has to be paginated by a keyset, or
+when it has a composite primary key:
+
+```elixir
+scylla do
+  table "events"
+  partition_key :account_id
+  clustering_key :occurred_at
+  clustering_key :event_id, order: :desc
+end
+```
+
+A resource that declares neither keeps the composite partition key it had
+before.
+
+### Multi-Domain Applications
+
+The domain a resource belongs to is part of its identity: two resources with
+the same name in different domains resolve to different tables, and each
+resource is bound to the repository that serves its domain.
+
+```elixir
+# The repository a domain's resources are bound to.
+config :my_app, MyApp.GamesDomain, repo: MyApp.GamesRepo
+
+# A resource that declares no repository of its own uses the one configured
+# for its domain; a resource that declares one uses its own.
+scylla do
+  table "events"
+end
+```
+
+Migrations are generated and executed per domain: a migration generated for a
+resource of one domain is applied to the keyspace of that domain, and the run
+report names the domain each migration belongs to.
+
+### Tenant Isolation
+
+A resource isolates its tenants in one of two ways.
+
+```elixir
+# The tenant is a column of the row: a read under a tenant only sees the
+# rows of that tenant, and a write under a tenant records it.
+multitenancy do
+  strategy(:attribute)
+  attribute(:org_id)
+end
+
+# The tenant selects the keyspace the statement is issued against.
+scylla do
+  table "events"
+
+  multitenancy(strategy: :keyspace, keyspace_prefix: "tenant_")
+end
+```
+
 ### Repo Configuration
 
 ```elixir
@@ -244,9 +304,10 @@ config :my_app, MyApp.Repo,
 | **No complex aggregations** | Materialized views or custom aggregation |
 | **No ACID transactions** | Use LWT for single-partition operations |
 | **Limited WHERE without indexes** | Create secondary indexes or materialized views |
-| **No OFFSET** | Use keyset pagination via `paging_state` (default mode) |
+| **No OFFSET** | Use keyset pagination — an offset request is refused with an explicit error |
 | **Cluster requires same port** | Configure all nodes on the same port, or use single-node connection |
-| **Relationship aggregates (has_many/many_to_many)** | Not yet implemented; use denormalization or materialized views |
+| **Relationship aggregates over a `many_to_many`** | Not aggregatable; use denormalization or materialized views |
+| **A keyset-paginated read has to restrict the partition key** | ScyllaDB can only order the rows of a single partition — filter by the partition key, or declare it with `partition_key` |
 
 ---
 

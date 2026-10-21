@@ -19,9 +19,13 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   alias AshScylla.DataLayer.QueryBuilder
   alias AshScylla.ScyllaContainer, warn: false
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defp scylla_container_config do
     ScyllaContainer.new()
     |> ScyllaContainer.with_image("scylladb/scylla:5.4")
@@ -339,143 +343,127 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "QueryBuilder generates valid CQL" do
     test "simple SELECT with equality filter", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id,
-          "QB Test",
-          "active"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id,
+        "QB Test",
+        "active"
+      ])
 
-        query = %AshScylla.Query{
-          resource: nil,
-          repo: nil,
-          table: "ash_scylla_dl_test.items",
-          filters: [%{operator: :eq, left: %{name: :status}, right: %{value: "active"}}],
-          sorts: [],
-          limit: 10,
-          select: [:id, :name],
-          tenant: nil
-        }
+      query = %AshScylla.Query{
+        resource: nil,
+        repo: nil,
+        table: "ash_scylla_dl_test.items",
+        filters: [%{operator: :eq, left: %{name: :status}, right: %{value: "active"}}],
+        sorts: [],
+        limit: 10,
+        select: [:id, :name],
+        tenant: nil
+      }
 
-        {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
-        assert cql =~ "SELECT id, name FROM ash_scylla_dl_test.items"
-        assert cql =~ "WHERE"
-        assert cql =~ "LIMIT ?"
-        assert "active" in params
-        assert {"int", 10} in params
+      {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
+      assert cql =~ "SELECT id, name FROM ash_scylla_dl_test.items"
+      assert cql =~ "WHERE"
+      assert cql =~ "LIMIT ?"
+      assert "active" in params
+      assert {"int", 10} in params
 
-        # Verify the generated CQL actually executes
-        encoded = Enum.map(params, &encode_param/1)
-        {:ok, result} = Xandra.execute(conn, cql, encoded)
-        assert result.content != []
-      end
+      # Verify the generated CQL actually executes
+      encoded = Enum.map(params, &encode_param/1)
+      {:ok, result} = Xandra.execute(conn, cql, encoded)
+      assert result.content != []
     end
 
     test "SELECT with IN filter", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id,
-          "IN Test",
-          "pending"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id,
+        "IN Test",
+        "pending"
+      ])
 
-        query = %AshScylla.Query{
-          resource: nil,
-          repo: nil,
-          table: "ash_scylla_dl_test.items",
-          filters: [
-            %{operator: :in, left: %{name: :status}, right: %{value: ["active", "pending"]}}
-          ],
-          sorts: [],
-          limit: nil,
-          select: nil,
-          tenant: nil
-        }
+      query = %AshScylla.Query{
+        resource: nil,
+        repo: nil,
+        table: "ash_scylla_dl_test.items",
+        filters: [
+          %{operator: :in, left: %{name: :status}, right: %{value: ["active", "pending"]}}
+        ],
+        sorts: [],
+        limit: nil,
+        select: nil,
+        tenant: nil
+      }
 
-        {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
-        assert cql =~ "IN"
-        assert "active" in params
-        assert "pending" in params
+      {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
+      assert cql =~ "IN"
+      assert "active" in params
+      assert "pending" in params
 
-        encoded = Enum.map(params, &encode_param/1)
-        {:ok, result} = Xandra.execute(conn, cql <> " ALLOW FILTERING", encoded)
-        assert result.content != []
-      end
+      encoded = Enum.map(params, &encode_param/1)
+      {:ok, result} = Xandra.execute(conn, cql <> " ALLOW FILTERING", encoded)
+      assert result.content != []
     end
 
     test "SELECT with comparison filters (gt, lt)", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, value) VALUES (?, ?, ?)", [
-          id,
-          "Range Test",
-          50
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, value) VALUES (?, ?, ?)", [
+        id,
+        "Range Test",
+        50
+      ])
 
-        query = %AshScylla.Query{
-          resource: nil,
-          repo: nil,
-          table: "ash_scylla_dl_test.items",
-          filters: [
-            %{operator: :>=, left: %{name: :value}, right: %{value: 40}},
-            %{operator: :<=, left: %{name: :value}, right: %{value: 60}}
-          ],
-          sorts: [],
-          limit: 10,
-          select: nil,
-          tenant: nil
-        }
+      query = %AshScylla.Query{
+        resource: nil,
+        repo: nil,
+        table: "ash_scylla_dl_test.items",
+        filters: [
+          %{operator: :>=, left: %{name: :value}, right: %{value: 40}},
+          %{operator: :<=, left: %{name: :value}, right: %{value: 60}}
+        ],
+        sorts: [],
+        limit: 10,
+        select: nil,
+        tenant: nil
+      }
 
-        {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
-        assert cql =~ ">="
-        assert cql =~ "<="
-        assert 40 in params
-        assert 60 in params
+      {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
+      assert cql =~ ">="
+      assert cql =~ "<="
+      assert 40 in params
+      assert 60 in params
 
-        encoded = Enum.map(params, &encode_param/1)
-        {:ok, result} = Xandra.execute(conn, cql <> " ALLOW FILTERING", encoded)
-        assert result.content != []
-      end
+      encoded = Enum.map(params, &encode_param/1)
+      {:ok, result} = Xandra.execute(conn, cql <> " ALLOW FILTERING", encoded)
+      assert result.content != []
     end
 
     test "SELECT with ORDER BY", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, value) VALUES (?, ?, ?)", [
-          id,
-          "Sort Test",
-          100
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, value) VALUES (?, ?, ?)", [
+        id,
+        "Sort Test",
+        100
+      ])
 
-        query = %AshScylla.Query{
-          resource: nil,
-          repo: nil,
-          table: "ash_scylla_dl_test.items",
-          filters: [],
-          sorts: [value: :desc],
-          limit: 10,
-          select: nil,
-          tenant: nil
-        }
+      query = %AshScylla.Query{
+        resource: nil,
+        repo: nil,
+        table: "ash_scylla_dl_test.items",
+        filters: [],
+        sorts: [value: :desc],
+        limit: 10,
+        select: nil,
+        tenant: nil
+      }
 
-        {:ok, {cql, _params}} = QueryBuilder.build_optimized_query(query)
-        assert cql =~ "ORDER BY"
-        assert cql =~ "desc"
-      end
+      {:ok, {cql, _params}} = QueryBuilder.build_optimized_query(query)
+      assert cql =~ "ORDER BY"
+      assert cql =~ "desc"
     end
   end
 
@@ -485,131 +473,107 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "type pipeline: Elixir type → CQL → Xandra → Elixir type" do
     test "FLOAT round-trip preserves float type", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, score) VALUES (?, ?, ?)", [
-          id,
-          "Float Test",
-          {:float, 3.14}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, score) VALUES (?, ?, ?)", [
+        id,
+        "Float Test",
+        {:float, 3.14}
+      ])
 
-        result = xq(conn, "SELECT score FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        [row] = rows_to_maps(result)
-        assert is_float(row["score"])
-        assert abs(row["score"] - 3.14) < 0.001
-      end
+      result = xq(conn, "SELECT score FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      [row] = rows_to_maps(result)
+      assert is_float(row["score"])
+      assert abs(row["score"] - 3.14) < 0.001
     end
 
     test "BOOLEAN round-trip preserves boolean type", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, active) VALUES (?, ?, ?)", [
-          id,
-          "Bool Test",
-          true
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, active) VALUES (?, ?, ?)", [
+        id,
+        "Bool Test",
+        true
+      ])
 
-        result = xq(conn, "SELECT active FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        [row] = rows_to_maps(result)
-        assert row["active"] == true
-        assert is_boolean(row["active"])
-      end
+      result = xq(conn, "SELECT active FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      [row] = rows_to_maps(result)
+      assert row["active"] == true
+      assert is_boolean(row["active"])
     end
 
     test "TIMESTAMP round-trip preserves DateTime type", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
-        dt = ~U[2024-06-15 10:30:00Z]
+      id = uid()
+      dt = ~U[2024-06-15 10:30:00Z]
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, created_at) VALUES (?, ?, ?)", [
-          id,
-          "TS Test",
-          {:timestamp, dt}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, created_at) VALUES (?, ?, ?)", [
+        id,
+        "TS Test",
+        {:timestamp, dt}
+      ])
 
-        result = xq(conn, "SELECT created_at FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        [row] = rows_to_maps(result)
-        assert %DateTime{} = row["created_at"]
-        assert row["created_at"].year == 2024
-        assert row["created_at"].month == 6
-        assert row["created_at"].day == 15
-      end
+      result = xq(conn, "SELECT created_at FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      [row] = rows_to_maps(result)
+      assert %DateTime{} = row["created_at"]
+      assert row["created_at"].year == 2024
+      assert row["created_at"].month == 6
+      assert row["created_at"].day == 15
     end
 
     test "LIST<TEXT> round-trip preserves list type", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
-        tags = ["elixir", "scylla", "integration"]
+      id = uid()
+      tags = ["elixir", "scylla", "integration"]
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
-          id,
-          "List Test",
-          {:list, tags}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
+        id,
+        "List Test",
+        {:list, tags}
+      ])
 
-        result = xq(conn, "SELECT tags FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        [row] = rows_to_maps(result)
-        assert is_list(row["tags"])
-        assert length(row["tags"]) == 3
-      end
+      result = xq(conn, "SELECT tags FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      [row] = rows_to_maps(result)
+      assert is_list(row["tags"])
+      assert length(row["tags"]) == 3
     end
 
     test "MAP<TEXT, TEXT> round-trip preserves map type", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
-        metadata = %{"env" => "test", "version" => "1.0"}
+      id = uid()
+      metadata = %{"env" => "test", "version" => "1.0"}
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, metadata) VALUES (?, ?, ?)", [
-          id,
-          "Map Test",
-          {:map, metadata}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, metadata) VALUES (?, ?, ?)", [
+        id,
+        "Map Test",
+        {:map, metadata}
+      ])
 
-        result = xq(conn, "SELECT metadata FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        [row] = rows_to_maps(result)
-        assert is_map(row["metadata"])
-        assert row["metadata"]["env"] == "test"
-        assert row["metadata"]["version"] == "1.0"
-      end
+      result = xq(conn, "SELECT metadata FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      [row] = rows_to_maps(result)
+      assert is_map(row["metadata"])
+      assert row["metadata"]["env"] == "test"
+      assert row["metadata"]["version"] == "1.0"
     end
 
     test "NULL values round-trip preserves nil", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name) VALUES (?, ?)", [
-          id,
-          "Null Test"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name) VALUES (?, ?)", [
+        id,
+        "Null Test"
+      ])
 
-        result =
-          xq(
-            conn,
-            "SELECT name, status, value, score, active FROM ash_scylla_dl_test.items WHERE id = ?",
-            [id]
-          )
+      result =
+        xq(
+          conn,
+          "SELECT name, status, value, score, active FROM ash_scylla_dl_test.items WHERE id = ?",
+          [id]
+        )
 
-        [row] = rows_to_maps(result)
-        assert row["name"] == "Null Test"
-        assert row["status"] == nil
-        assert row["value"] == nil
-        assert row["score"] == nil
-        assert row["active"] == nil
-      end
+      [row] = rows_to_maps(result)
+      assert row["name"] == "Null Test"
+      assert row["status"] == nil
+      assert row["value"] == nil
+      assert row["score"] == nil
+      assert row["active"] == nil
     end
   end
 
@@ -619,326 +583,294 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "filter operations against real DB" do
     test "OR filter on same column (IN rewrite)", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id1 = uid()
-        id2 = uid()
+      id1 = uid()
+      id2 = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id1,
-          "OR Test 1",
-          "active"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id1,
+        "OR Test 1",
+        "active"
+      ])
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id2,
-          "OR Test 2",
-          "pending"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id2,
+        "OR Test 2",
+        "pending"
+      ])
 
-        # Query using IN (which is how OR on same column is rewritten)
-        result =
-          xq(
-            conn,
-            "SELECT * FROM ash_scylla_dl_test.items WHERE status IN (?, ?) ALLOW FILTERING",
-            [
-              "active",
-              "pending"
-            ]
-          )
+      # Query using IN (which is how OR on same column is rewritten)
+      result =
+        xq(
+          conn,
+          "SELECT * FROM ash_scylla_dl_test.items WHERE status IN (?, ?) ALLOW FILTERING",
+          [
+            "active",
+            "pending"
+          ]
+        )
 
-        assert result.num_rows >= 2
-      end
+      assert result.num_rows >= 2
     end
 
     test "AND filter on different columns", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
+        [id, "AND Test", "active", 42]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
-          [id, "AND Test", "active", 42]
+          "SELECT * FROM ash_scylla_dl_test.items WHERE status = ? AND value = ? ALLOW FILTERING",
+          [
+            "active",
+            42
+          ]
         )
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM ash_scylla_dl_test.items WHERE status = ? AND value = ? ALLOW FILTERING",
-            [
-              "active",
-              42
-            ]
-          )
-
-        assert result.num_rows >= 1
-        [row] = rows_to_maps(result)
-        assert row["name"] == "AND Test"
-      end
+      assert result.num_rows >= 1
+      [row] = rows_to_maps(result)
+      assert row["name"] == "AND Test"
     end
 
     test "range filter with secondary index", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, value) VALUES (?, ?, ?)", [
-          id,
-          "Range Test",
-          50
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, value) VALUES (?, ?, ?)", [
+        id,
+        "Range Test",
+        50
+      ])
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM ash_scylla_dl_test.items WHERE value >= ? AND value <= ? ALLOW FILTERING",
-            [40, 60]
-          )
+      result =
+        xq(
+          conn,
+          "SELECT * FROM ash_scylla_dl_test.items WHERE value >= ? AND value <= ? ALLOW FILTERING",
+          [40, 60]
+        )
 
-        assert result.num_rows >= 1
-      end
+      assert result.num_rows >= 1
     end
 
     test "IN operator via QueryBuilder against real data", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id1 = uid()
-        id2 = uid()
-        id3 = uid()
+      id1 = uid()
+      id2 = uid()
+      id3 = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id1,
-          "IN-Complex A",
-          "active"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id1,
+        "IN-Complex A",
+        "active"
+      ])
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id2,
-          "IN-Complex B",
-          "pending"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id2,
+        "IN-Complex B",
+        "pending"
+      ])
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id3,
-          "IN-Complex C",
-          "archived"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id3,
+        "IN-Complex C",
+        "archived"
+      ])
 
-        # Build IN filter via QueryBuilder and execute the generated CQL
-        {cql, _params} =
-          QueryBuilder.filter_to_cql(
-            %{
-              operator: :in,
-              left: %{name: :status},
-              right: %{value: ["active", "pending"]}
-            },
-            %MapSet{},
-            %{}
-          )
-
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["active", "pending"])
-        rows = rows_to_maps(result)
-        names = Enum.map(rows, fn row -> row["name"] end)
-        assert "IN-Complex A" in names
-        assert "IN-Complex B" in names
-        refute "IN-Complex C" in names
-      end
-    end
-
-    test "OR operator (different columns) raises error (CQL has no OR)", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        # OR across different columns: status = active OR value = 10
-        # CQL does not support OR — this must raise
-        assert_raise AshScylla.Error, ~r/CQL does not support OR/, fn ->
-          QueryBuilder.filter_to_cql(
-            %{
-              op: :or,
-              left: %{operator: :eq, left: %{name: :status}, right: %{value: "active"}},
-              right: %{operator: :eq, left: %{name: :value}, right: %{value: 10}}
-            },
-            %MapSet{},
-            %{}
-          )
-        end
-      end
-    end
-
-    test "AND operator (different columns) via QueryBuilder", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id1 = uid()
-        id2 = uid()
-
-        xq(
-          conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value, score) VALUES (?, ?, ?, ?, ?)",
-          [
-            id1,
-            "AND-Complex 1",
-            "active",
-            42,
-            3.5
-          ]
-        )
-
-        xq(
-          conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value, score) VALUES (?, ?, ?, ?, ?)",
-          [
-            id2,
-            "AND-Complex 2",
-            "active",
-            99,
-            3.5
-          ]
-        )
-
-        # AND across three columns: status = active AND value = 42 AND score = 3.5
-        filter = %{
-          op: :and,
-          left: %{
-            op: :and,
-            left: %{operator: :eq, left: %{name: :status}, right: %{value: "active"}},
-            right: %{operator: :eq, left: %{name: :value}, right: %{value: 42}}
-          },
-          right: %{operator: :eq, left: %{name: :score}, right: %{value: 3.5}}
-        }
-
-        {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
-        encoded = Enum.map(["active", 42, 3.5], &encode_param/1)
-
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["active", 42, 3.5])
-        rows = rows_to_maps(result)
-        assert length(rows) == 1
-        [row] = rows
-        assert row["name"] == "AND-Complex 1"
-      end
-    end
-
-    test "IN + AND composite query via QueryBuilder", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id1 = uid()
-        id2 = uid()
-        id3 = uid()
-
-        xq(
-          conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
-          [
-            id1,
-            "IN-AND 1",
-            "active",
-            10
-          ]
-        )
-
-        xq(
-          conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
-          [
-            id2,
-            "IN-AND 2",
-            "pending",
-            20
-          ]
-        )
-
-        xq(
-          conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
-          [
-            id3,
-            "IN-AND 3",
-            "active",
-            20
-          ]
-        )
-
-        # IN (status) AND value = 20
-        filter = %{
-          op: :and,
-          left: %{
+      # Build IN filter via QueryBuilder and execute the generated CQL
+      {cql, _params} =
+        QueryBuilder.filter_to_cql(
+          %{
             operator: :in,
             left: %{name: :status},
             right: %{value: ["active", "pending"]}
           },
-          right: %{operator: :eq, left: %{name: :value}, right: %{value: 20}}
-        }
+          %MapSet{},
+          %{}
+        )
 
-        {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["active", "pending"])
+      rows = rows_to_maps(result)
+      names = Enum.map(rows, fn row -> row["name"] end)
+      assert "IN-Complex A" in names
+      assert "IN-Complex B" in names
+      refute "IN-Complex C" in names
+    end
 
-        # Params order: from IN clause (active, pending), then value (20)
-        encoded = Enum.map(["active", "pending", 20], &encode_param/1)
-
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["active", "pending", 20])
-        rows = rows_to_maps(result)
-        names = Enum.map(rows, fn row -> row["name"] end)
-        assert "IN-AND 2" in names
-        assert "IN-AND 3" in names
-        refute "IN-AND 1" in names
+    test "OR operator (different columns) raises error (CQL has no OR)", %{conn: _conn} do
+      # OR across different columns: status = active OR value = 10
+      # CQL does not support OR — this must raise
+      assert_raise AshScylla.Error, ~r/CQL does not support OR/, fn ->
+        QueryBuilder.filter_to_cql(
+          %{
+            op: :or,
+            left: %{operator: :eq, left: %{name: :status}, right: %{value: "active"}},
+            right: %{operator: :eq, left: %{name: :value}, right: %{value: 10}}
+          },
+          %MapSet{},
+          %{}
+        )
       end
     end
 
-    test "OR (same column) rewritten to IN via QueryBuilder", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id1 = uid()
-        id2 = uid()
-        id3 = uid()
+    test "AND operator (different columns) via QueryBuilder", %{conn: conn} do
+      id1 = uid()
+      id2 = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value, score) VALUES (?, ?, ?, ?, ?)",
+        [
           id1,
-          "OR-IN 1",
-          "active"
-        ])
+          "AND-Complex 1",
+          "active",
+          42,
+          3.5
+        ]
+      )
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value, score) VALUES (?, ?, ?, ?, ?)",
+        [
           id2,
-          "OR-IN 2",
-          "pending"
-        ])
+          "AND-Complex 2",
+          "active",
+          99,
+          3.5
+        ]
+      )
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id3,
-          "OR-IN 3",
-          "archived"
-        ])
-
-        # OR on same column gets rewritten to IN by QueryBuilder
-        filter = %{
-          op: :or,
+      # AND across three columns: status = active AND value = 42 AND score = 3.5
+      filter = %{
+        op: :and,
+        left: %{
+          op: :and,
           left: %{operator: :eq, left: %{name: :status}, right: %{value: "active"}},
-          right: %{operator: :eq, left: %{name: :status}, right: %{value: "pending"}}
-        }
+          right: %{operator: :eq, left: %{name: :value}, right: %{value: 42}}
+        },
+        right: %{operator: :eq, left: %{name: :score}, right: %{value: 3.5}}
+      }
 
-        {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
-        # Must be rewritten to IN clause, not OR
-        assert cql =~ "IN ("
+      {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      encoded = Enum.map(["active", 42, 3.5], &encode_param/1)
 
-        encoded = Enum.map(["active", "pending"], &encode_param/1)
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["active", 42, 3.5])
+      rows = rows_to_maps(result)
+      assert length(rows) == 1
+      [row] = rows
+      assert row["name"] == "AND-Complex 1"
+    end
 
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["active", "pending"])
-        rows = rows_to_maps(result)
-        names = Enum.map(rows, fn row -> row["name"] end)
-        assert "OR-IN 1" in names
-        assert "OR-IN 2" in names
-        refute "OR-IN 3" in names
-      end
+    test "IN + AND composite query via QueryBuilder", %{conn: conn} do
+      id1 = uid()
+      id2 = uid()
+      id3 = uid()
+
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
+        [
+          id1,
+          "IN-AND 1",
+          "active",
+          10
+        ]
+      )
+
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
+        [
+          id2,
+          "IN-AND 2",
+          "pending",
+          20
+        ]
+      )
+
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
+        [
+          id3,
+          "IN-AND 3",
+          "active",
+          20
+        ]
+      )
+
+      # IN (status) AND value = 20
+      filter = %{
+        op: :and,
+        left: %{
+          operator: :in,
+          left: %{name: :status},
+          right: %{value: ["active", "pending"]}
+        },
+        right: %{operator: :eq, left: %{name: :value}, right: %{value: 20}}
+      }
+
+      {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+
+      # Params order: from IN clause (active, pending), then value (20)
+      _encoded = Enum.map(["active", "pending", 20], &encode_param/1)
+
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["active", "pending", 20])
+      rows = rows_to_maps(result)
+      names = Enum.map(rows, fn row -> row["name"] end)
+      assert "IN-AND 2" in names
+      assert "IN-AND 3" in names
+      refute "IN-AND 1" in names
+    end
+
+    test "OR (same column) rewritten to IN via QueryBuilder", %{conn: conn} do
+      id1 = uid()
+      id2 = uid()
+      id3 = uid()
+
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id1,
+        "OR-IN 1",
+        "active"
+      ])
+
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id2,
+        "OR-IN 2",
+        "pending"
+      ])
+
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id3,
+        "OR-IN 3",
+        "archived"
+      ])
+
+      # OR on same column gets rewritten to IN by QueryBuilder
+      filter = %{
+        op: :or,
+        left: %{operator: :eq, left: %{name: :status}, right: %{value: "active"}},
+        right: %{operator: :eq, left: %{name: :status}, right: %{value: "pending"}}
+      }
+
+      {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      # Must be rewritten to IN clause, not OR
+      assert cql =~ "IN ("
+
+      _encoded = Enum.map(["active", "pending"], &encode_param/1)
+
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["active", "pending"])
+      rows = rows_to_maps(result)
+      names = Enum.map(rows, fn row -> row["name"] end)
+      assert "OR-IN 1" in names
+      assert "OR-IN 2" in names
+      refute "OR-IN 3" in names
     end
   end
 
@@ -948,38 +880,26 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "error handling" do
     test "querying non-existent table returns error", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        assert_raise RuntimeError, ~r/Query failed/, fn ->
-          xq(conn, "SELECT * FROM ash_scylla_dl_test.nonexistent_table")
-        end
+      assert_raise RuntimeError, ~r/Query failed/, fn ->
+        xq(conn, "SELECT * FROM ash_scylla_dl_test.nonexistent_table")
       end
     end
 
     test "insert with missing primary key returns error", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        assert_raise RuntimeError, ~r/Query failed/, fn ->
-          xq(conn, "INSERT INTO ash_scylla_dl_test.items (name) VALUES (?)", ["No PK"])
-        end
+      assert_raise RuntimeError, ~r/Query failed/, fn ->
+        xq(conn, "INSERT INTO ash_scylla_dl_test.items (name) VALUES (?)", ["No PK"])
       end
     end
 
     test "filter on non-indexed column is rejected by ScyllaDB", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name) VALUES (?, ?)", [id, "No Index"])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name) VALUES (?, ?)", [id, "No Index"])
 
-        # name column has no secondary index, so filtering on it should fail
-        # ScyllaDB rejects queries that would require ALLOW FILTERING
-        assert_raise RuntimeError, ~r/Query failed|filtering|ALLOW FILTERING/, fn ->
-          xq(conn, "SELECT * FROM ash_scylla_dl_test.items WHERE name = ?", ["No Index"])
-        end
+      # name column has no secondary index, so filtering on it should fail
+      # ScyllaDB rejects queries that would require ALLOW FILTERING
+      assert_raise RuntimeError, ~r/Query failed|filtering|ALLOW FILTERING/, fn ->
+        xq(conn, "SELECT * FROM ash_scylla_dl_test.items WHERE name = ?", ["No Index"])
       end
     end
   end
@@ -990,29 +910,25 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "bulk operations" do
     test "batch insert multiple records", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        ids = Enum.map(1..5, fn _ -> uid() end)
+      ids = Enum.map(1..5, fn _ -> uid() end)
 
-        # Use batch insert
-        batch_cql = """
-          BEGIN BATCH
-          #{Enum.map_join(ids, "\n", fn _ -> "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)" end)}
-          APPLY BATCH
-        """
+      # Use batch insert
+      batch_cql = """
+        BEGIN BATCH
+        #{Enum.map_join(ids, "\n", fn _ -> "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)" end)}
+        APPLY BATCH
+      """
 
-        params =
-          Enum.flat_map(ids, fn id -> [id, "Batch-#{String.slice(id, 0, 4)}", "active"] end)
+      params =
+        Enum.flat_map(ids, fn id -> [id, "Batch-#{String.slice(id, 0, 4)}", "active"] end)
 
-        {:ok, _} = Xandra.execute(conn, batch_cql, Enum.map(params, &encode_param/1))
+      {:ok, _} = Xandra.execute(conn, batch_cql, Enum.map(params, &encode_param/1))
 
-        # Verify all inserted
-        result =
-          xq(conn, "SELECT count(*) FROM ash_scylla_dl_test.items WHERE status = ?", ["active"])
+      # Verify all inserted
+      result =
+        xq(conn, "SELECT count(*) FROM ash_scylla_dl_test.items WHERE status = ?", ["active"])
 
-        assert result.num_rows >= 1
-      end
+      assert result.num_rows >= 1
     end
   end
 
@@ -1022,43 +938,33 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "consistency levels" do
     test "write and read with LOCAL_QUORUM consistency", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        {:ok, prepared} =
-          Xandra.prepare(
-            conn,
-            "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)"
-          )
+      {:ok, prepared} =
+        Xandra.prepare(
+          conn,
+          "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)"
+        )
 
-        {:ok, _} =
-          Xandra.execute(conn, prepared, [id, "Quorum Test", "active"],
-            consistency: :local_quorum
-          )
+      {:ok, _} =
+        Xandra.execute(conn, prepared, [id, "Quorum Test", "active"], consistency: :local_quorum)
 
-        result = xq(conn, "SELECT * FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        assert result.num_rows == 1
-        [row] = rows_to_maps(result)
-        assert row["name"] == "Quorum Test"
-      end
+      result = xq(conn, "SELECT * FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      assert result.num_rows == 1
+      [row] = rows_to_maps(result)
+      assert row["name"] == "Quorum Test"
     end
 
     test "write and read with ONE consistency", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        {:ok, prepared} =
-          Xandra.prepare(conn, "INSERT INTO ash_scylla_dl_test.items (id, name) VALUES (?, ?)")
+      {:ok, prepared} =
+        Xandra.prepare(conn, "INSERT INTO ash_scylla_dl_test.items (id, name) VALUES (?, ?)")
 
-        {:ok, _} = Xandra.execute(conn, prepared, [id, "One Test"], consistency: :one)
+      {:ok, _} = Xandra.execute(conn, prepared, [id, "One Test"], consistency: :one)
 
-        result = xq(conn, "SELECT * FROM ash_scylla_dl_test.items WHERE id = ?", [id])
-        assert result.num_rows == 1
-      end
+      result = xq(conn, "SELECT * FROM ash_scylla_dl_test.items WHERE id = ?", [id])
+      assert result.num_rows == 1
     end
   end
 
@@ -1068,256 +974,224 @@ defmodule AshScylla.DataLayer.IntegrationTest do
 
   describe "has operator (CONTAINS) against real DB" do
     test "has on LIST column via QueryBuilder", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
-          id,
-          "Has Test",
-          {:list, ["elixir", "scylla", "ash"]}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
+        id,
+        "Has Test",
+        {:list, ["elixir", "scylla", "ash"]}
+      ])
 
-        # Build CONTAINS filter via QueryBuilder
-        {cql, params} =
-          QueryBuilder.filter_to_cql(
-            %{
-              operator: :has,
-              left: %{name: :tags},
-              right: %{value: "elixir"}
-            },
-            %MapSet{},
-            %{}
-          )
+      # Build CONTAINS filter via QueryBuilder
+      {cql, params} =
+        QueryBuilder.filter_to_cql(
+          %{
+            operator: :has,
+            left: %{name: :tags},
+            right: %{value: "elixir"}
+          },
+          %MapSet{},
+          %{}
+        )
 
-        assert cql == "tags CONTAINS ?"
-        assert params == ["elixir"]
+      assert cql == "tags CONTAINS ?"
+      assert params == ["elixir"]
 
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["elixir"])
-        assert result.num_rows >= 1
-        [row] = rows_to_maps(result)
-        assert row["name"] == "Has Test"
-      end
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["elixir"])
+      assert result.num_rows >= 1
+      [row] = rows_to_maps(result)
+      assert row["name"] == "Has Test"
     end
 
     test "has on LIST column — no match returns empty", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
-          id,
-          "No Match",
-          {:list, ["elixir", "scylla"]}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
+        id,
+        "No Match",
+        {:list, ["elixir", "scylla"]}
+      ])
 
-        {cql, params} =
-          QueryBuilder.filter_to_cql(
-            %{
-              operator: :has,
-              left: %{name: :tags},
-              right: %{value: "ruby"}
-            },
-            %MapSet{},
-            %{}
-          )
+      {cql, _params} =
+        QueryBuilder.filter_to_cql(
+          %{
+            operator: :has,
+            left: %{name: :tags},
+            right: %{value: "ruby"}
+          },
+          %MapSet{},
+          %{}
+        )
 
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["ruby"])
-        assert result.num_rows == 0
-      end
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["ruby"])
+      assert result.num_rows == 0
     end
 
     test "has via Ash.Query.Operator.Has struct", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
-          id,
-          "Has Struct",
-          {:list, ["rust", "go"]}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
+        id,
+        "Has Struct",
+        {:list, ["rust", "go"]}
+      ])
 
-        {cql, params} =
-          QueryBuilder.filter_to_cql(
-            %Ash.Query.Operator.Has{
-              left: %{name: :tags},
-              right: "rust"
-            },
-            %MapSet{},
-            %{}
-          )
+      {cql, _params} =
+        QueryBuilder.filter_to_cql(
+          %Ash.Query.Operator.Has{
+            left: %{name: :tags},
+            right: "rust"
+          },
+          %MapSet{},
+          %{}
+        )
 
-        assert cql == "tags CONTAINS ?"
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["rust"])
-        assert result.num_rows >= 1
-      end
+      assert cql == "tags CONTAINS ?"
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["rust"])
+      assert result.num_rows >= 1
     end
   end
 
   describe "overlaps operator against real DB" do
     test "overlaps with single value → CONTAINS", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
-          id,
-          "Overlap Single",
-          {:list, ["elixir", "scylla"]}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
+        id,
+        "Overlap Single",
+        {:list, ["elixir", "scylla"]}
+      ])
 
-        {cql, params} =
-          QueryBuilder.filter_to_cql(
-            %Ash.Query.Operator.Overlaps{
-              left: %{name: :tags},
-              right: ["elixir"]
-            },
-            %MapSet{},
-            %{}
-          )
+      {cql, _params} =
+        QueryBuilder.filter_to_cql(
+          %Ash.Query.Operator.Overlaps{
+            left: %{name: :tags},
+            right: ["elixir"]
+          },
+          %MapSet{},
+          %{}
+        )
 
-        assert cql == "tags CONTAINS ?"
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["elixir"])
-        assert result.num_rows >= 1
-      end
+      assert cql == "tags CONTAINS ?"
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["elixir"])
+      assert result.num_rows >= 1
     end
 
-    test "overlaps with multiple values raises error (CQL has no OR)", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        assert_raise AshScylla.Error, ~r/CQL does not support OR/, fn ->
-          QueryBuilder.filter_to_cql(
-            %Ash.Query.Operator.Overlaps{
-              left: %{name: :tags},
-              right: ["elixir", "rust"]
-            },
-            %MapSet{},
-            %{}
-          )
-        end
+    test "overlaps with multiple values raises error (CQL has no OR)", %{conn: _conn} do
+      assert_raise AshScylla.Error, ~r/CQL does not support OR/, fn ->
+        QueryBuilder.filter_to_cql(
+          %Ash.Query.Operator.Overlaps{
+            left: %{name: :tags},
+            right: ["elixir", "rust"]
+          },
+          %MapSet{},
+          %{}
+        )
       end
     end
 
     test "overlaps with no match returns empty", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
-          id,
-          "No Overlap",
-          {:list, ["elixir", "scylla"]}
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, tags) VALUES (?, ?, ?)", [
+        id,
+        "No Overlap",
+        {:list, ["elixir", "scylla"]}
+      ])
 
-        # Single-value overlaps → CONTAINS
-        {cql, _params} =
-          QueryBuilder.filter_to_cql(
-            %Ash.Query.Operator.Overlaps{
-              left: %{name: :tags},
-              right: ["ruby"]
-            },
-            %MapSet{},
-            %{}
-          )
+      # Single-value overlaps → CONTAINS
+      {cql, _params} =
+        QueryBuilder.filter_to_cql(
+          %Ash.Query.Operator.Overlaps{
+            left: %{name: :tags},
+            right: ["ruby"]
+          },
+          %MapSet{},
+          %{}
+        )
 
-        assert cql == "tags CONTAINS ?"
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["ruby"])
-        assert result.num_rows == 0
-      end
+      assert cql == "tags CONTAINS ?"
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["ruby"])
+      assert result.num_rows == 0
     end
   end
 
   describe "fragment integration against real DB" do
     test "fragment with raw CQL executes successfully", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
-          id,
-          "Fragment Test",
-          "active"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_dl_test.items (id, name, status) VALUES (?, ?, ?)", [
+        id,
+        "Fragment Test",
+        "active"
+      ])
 
-        # Simulate fragment("status = ?", "active") from Ash
-        {cql, params} =
-          QueryBuilder.filter_to_cql(
-            %{
-              __function__?: true,
-              name: :fragment,
-              arguments: [
-                {:raw, "status = "},
-                {:expr, "active"}
-              ]
-            },
-            %MapSet{},
-            %{}
-          )
+      # Simulate fragment("status = ?", "active") from Ash
+      {cql, params} =
+        QueryBuilder.filter_to_cql(
+          %{
+            __function__?: true,
+            name: :fragment,
+            arguments: [
+              {:raw, "status = "},
+              {:expr, "active"}
+            ]
+          },
+          %MapSet{},
+          %{}
+        )
 
-        assert cql == "status = ?"
-        assert params == ["active"]
+      assert cql == "status = ?"
+      assert params == ["active"]
 
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["active"])
-        assert result.num_rows >= 1
-        [row] = rows_to_maps(result)
-        assert row["name"] == "Fragment Test"
-      end
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["active"])
+      assert result.num_rows >= 1
+      [row] = rows_to_maps(result)
+      assert row["name"] == "Fragment Test"
     end
 
     test "fragment with multiple placeholders", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(
-          conn,
-          "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
-          [
-            id,
-            "Multi Fragment",
-            "active",
-            42
-          ]
+      xq(
+        conn,
+        "INSERT INTO ash_scylla_dl_test.items (id, name, status, value) VALUES (?, ?, ?, ?)",
+        [
+          id,
+          "Multi Fragment",
+          "active",
+          42
+        ]
+      )
+
+      {cql, params} =
+        QueryBuilder.filter_to_cql(
+          %{
+            __function__?: true,
+            name: :fragment,
+            arguments: [
+              {:raw, "status = "},
+              {:expr, "active"},
+              {:raw, " AND value = "},
+              {:expr, 42}
+            ]
+          },
+          %MapSet{},
+          %{}
         )
 
-        {cql, params} =
-          QueryBuilder.filter_to_cql(
-            %{
-              __function__?: true,
-              name: :fragment,
-              arguments: [
-                {:raw, "status = "},
-                {:expr, "active"},
-                {:raw, " AND value = "},
-                {:expr, 42}
-              ]
-            },
-            %MapSet{},
-            %{}
-          )
+      assert cql == "status = ? AND value = ?"
+      assert params == ["active", 42]
 
-        assert cql == "status = ? AND value = ?"
-        assert params == ["active", 42]
-
-        full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
-        result = xq(conn, full_cql, ["active", 42])
-        assert result.num_rows >= 1
-      end
+      full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
+      result = xq(conn, full_cql, ["active", 42])
+      assert result.num_rows >= 1
     end
   end
 end

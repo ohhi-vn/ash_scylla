@@ -135,6 +135,23 @@ defmodule AshScylla.DataLayer.SchemaMigration do
     end
   end
 
+  # Resolves the keyspace a resource's statements are *executed* against.
+  #
+  # A resource that declares its own keyspace is migrated into that keyspace —
+  # the declaration is the most specific statement of intent, and it is what
+  # keeps several domains of one application apart.
+  #
+  # A resource that does not declare one is migrated into the keyspace the run
+  # is using: an explicit override (e.g. `mix ash_scylla.migrate --keyspace`)
+  # when one was given, otherwise the running connection's keyspace, and the
+  # repository's keyspace as a last resort.
+  defp execution_keyspace(resource, repo, opts) do
+    case AshScylla.Migration.keyspace(resource) do
+      nil -> Keyword.get(opts, :keyspace) || resolve_keyspace(repo)
+      ks -> ks
+    end
+  end
+
   @doc false
   @spec table_not_found_error?(term()) :: boolean()
   def table_not_found_error?(%{message: msg}) when is_binary(msg),
@@ -190,7 +207,17 @@ defmodule AshScylla.DataLayer.SchemaMigration do
         {:ok, statements}
       else
         nodes = Keyword.get(opts, :nodes, resolve_nodes(repo))
-        migration_opts = Keyword.put_new(opts, :keyspace, resolve_keyspace(repo))
+
+        # The statements must be executed against the *resource's* keyspace,
+        # not the repository's. An application with several domains (or a
+        # resource that declares its own keyspace) would otherwise diff
+        # against the right keyspace but create or alter the table in the
+        # wrong one.
+        migration_opts =
+          opts
+          |> Keyword.put_new(:keyspace, execution_keyspace(resource, repo, opts))
+          |> Keyword.put_new(:nodes, nodes)
+
         Migrator.run(nodes, statements, migration_opts)
       end
     end

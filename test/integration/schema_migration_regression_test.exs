@@ -16,9 +16,13 @@ defmodule AshScylla.SchemaMigration.RegressionTest do
 
   alias AshScylla.DataLayer.SchemaMigration
   alias AshScylla.ScyllaContainer, warn: false
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defp direct_connect?, do: System.get_env("SCYLLA_DIRECT") != nil
 
   defp direct_host do
@@ -229,56 +233,46 @@ defmodule AshScylla.SchemaMigration.RegressionTest do
 
   describe "unqualified DDL (regression)" do
     test "diff/2 generates unqualified ALTER TABLE for an existing table", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping regression test")
-        :ok
-      else
-        ks = "ash_scylla_dl_test"
-        table = "regression_add_col"
+      ks = "ash_scylla_dl_test"
+      table = "regression_add_col"
 
-        Xandra.execute(
-          conn,
-          "CREATE TABLE IF NOT EXISTS #{ks}.#{table} (id UUID PRIMARY KEY, name TEXT)"
-        )
+      Xandra.execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS #{ks}.#{table} (id UUID PRIMARY KEY, name TEXT)"
+      )
 
-        resource = build_temp_resource(table, ks, [:id, :name, :extra])
+      resource = build_temp_resource(table, ks, [:id, :name, :extra])
 
-        statements = SchemaMigration.diff(resource, AshScylla.TestRepo)
+      statements = SchemaMigration.diff(resource, AshScylla.TestRepo)
 
-        assert Enum.any?(statements, fn stmt ->
-                 stmt =~ ~s/ALTER TABLE "#{ks}"."#{table}" ADD "extra"/
-               end),
-               "expected a keyspace-qualified ALTER TABLE ADD, got: #{inspect(statements)}"
-      end
+      assert Enum.any?(statements, fn stmt ->
+               stmt =~ ~s/ALTER TABLE "#{ks}"."#{table}" ADD "extra"/
+             end),
+             "expected a keyspace-qualified ALTER TABLE ADD, got: #{inspect(statements)}"
     end
 
     test "migrate/2 succeeds when only ALTER TABLE ADD is required", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available - skipping regression test")
-        :ok
-      else
-        ks = "ash_scylla_dl_test"
-        table = "regression_migrate"
+      ks = "ash_scylla_dl_test"
+      table = "regression_migrate"
 
+      Xandra.execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS #{ks}.#{table} (id UUID PRIMARY KEY, name TEXT)"
+      )
+
+      resource = build_temp_resource(table, ks, [:id, :name, :extra])
+
+      assert {:ok, _} = SchemaMigration.migrate(resource, AshScylla.TestRepo)
+
+      {:ok, page} =
         Xandra.execute(
           conn,
-          "CREATE TABLE IF NOT EXISTS #{ks}.#{table} (id UUID PRIMARY KEY, name TEXT)"
+          "SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+          [{"text", ks}, {"text", table}]
         )
 
-        resource = build_temp_resource(table, ks, [:id, :name, :extra])
-
-        assert {:ok, _} = SchemaMigration.migrate(resource, AshScylla.TestRepo)
-
-        {:ok, page} =
-          Xandra.execute(
-            conn,
-            "SELECT column_name FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
-            [{"text", ks}, {"text", table}]
-          )
-
-        column_names = extract_column(page, "column_name")
-        assert "extra" in column_names
-      end
+      column_names = extract_column(page, "column_name")
+      assert "extra" in column_names
     end
   end
 end

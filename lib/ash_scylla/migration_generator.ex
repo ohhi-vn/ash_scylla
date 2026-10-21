@@ -675,11 +675,17 @@ defmodule AshScylla.MigrationGenerator do
         # Count existing migration files on disk, plus any generated earlier in
         # this run (tracked in the process dictionary) so that multiple
         # resources processed in a single invocation each get a distinct name.
+        #
+        # Dot-files are ignored: on filesystems that cannot store extended
+        # attributes natively (exFAT, SMB, many network mounts) macOS writes an
+        # AppleDouble companion file (`._<name>`) next to every file it
+        # creates. Those companions match the glob and would otherwise inflate
+        # the count, producing duplicate migration names.
         count =
           migration_path
           |> Path.join("*_migrate_*")
           |> Path.wildcard()
-          |> length()
+          |> Enum.count(&(not String.starts_with?(Path.basename(&1), ".")))
 
         run_count =
           Process.get(:ash_scylla_migration_run_count, 0)
@@ -716,6 +722,17 @@ defmodule AshScylla.MigrationGenerator do
 
       use AshScylla.Schema
 
+      # The resource (and the domain) this migration belongs to. The migration
+      # is applied to the keyspace of that resource, so that a run spanning
+      # several domains applies each domain's migrations to that domain's
+      # keyspace. The table names stay unqualified, so the file itself remains
+      # environment-independent.
+      @impl AshScylla.Schema
+      def target_resource, do: #{inspect(resource)}
+
+      @impl AshScylla.Schema
+      def target_domain, do: #{inspect(target_domain(resource))}
+
       @impl AshScylla.Schema
       def change do
     [
@@ -728,6 +745,16 @@ defmodule AshScylla.MigrationGenerator do
     contents = format(migration_file, contents, opts)
 
     {migration_file, contents}
+  end
+
+  # The domain a resource belongs to.
+  #
+  # A resource that is not a Spark DSL module — a resource defined in a test
+  # file, for instance — has no domain to report.
+  defp target_domain(resource) do
+    Ash.Resource.Info.domain(resource)
+  rescue
+    _ -> nil
   end
 
   defp render_cql_statements(statements) do

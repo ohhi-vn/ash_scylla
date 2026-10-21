@@ -46,11 +46,14 @@ defmodule AshScylla.DataLayer do
   - `:filter` - Filter queries
   - `:limit` - Limit results
   - `:select` - Select specific fields
-  - `:multitenancy` - Keyspace-based multitenancy
+  - `:multitenancy` - Tenant isolation by an attribute of the row, by the
+    keyspace the statement is issued against, or by surfacing the tenant in
+    the execution context
   - `:upsert` - Upsert records (INSERT IF NOT EXISTS with LWT)
   - `:update_query` - Bulk update via filtered queries
   - `:destroy_query` - Bulk delete via filtered queries
-  - `:keyset` - Token-based keyset pagination (the default pagination mode)
+  - `:keyset` - Keyset pagination: a cursor identifies a row, and the page
+    that follows it holds exactly the rows on the other side of it
   - `:distinct` - DISTINCT on partition key columns
   - `:sort` / `{:sort, _}` - ORDER BY on clustering columns
   - `:boolean_filter` - OR filter rewriting to IN where possible
@@ -65,7 +68,9 @@ defmodule AshScylla.DataLayer do
   - `:composite_primary_key` - Composite primary key support
   - `{:aggregate, :count}` / `{:aggregate, :sum}` / `{:aggregate, :avg}` / `{:aggregate, :min}` / `{:aggregate, :max}` - Per-partition aggregate functions
   - `{:query_aggregate, :count}` / `{:query_aggregate, :sum}` / `{:query_aggregate, :avg}` / `{:query_aggregate, :min}` / `{:query_aggregate, :max}` - Query-level aggregate functions (`Ash.count/2`, `Ash.sum/2`, etc.)
-  - `{:aggregate_relationship, _}` - Relationship aggregates (belongs_to via per-record subqueries)
+  - `{:aggregate_relationship, _}` - Relationship aggregates, computed with a
+    single grouped statement over the related table (the relationship types
+    the grouped path serves are `belongs_to`, `has_many` and `has_one`)
   - `{:atomic, :update}` - Atomic updates via LWT (IF clauses)
   - `{:atomic, :upsert}` - Atomic upserts via LWT
   - `{:atomic, :create}` - Atomic creates
@@ -90,9 +95,15 @@ defmodule AshScylla.DataLayer do
   - `{:filter_relationship, _}` - Relationship filtering not supported
   - `{:exists, :unrelated}` - Exists queries not supported
   - `{:aggregate, :unrelated}` - Unrelated aggregates not supported
+  - `{:aggregate_relationship, _}` for a relationship of an unsupported type -
+    The grouped aggregate path serves `belongs_to`, `has_many` and `has_one`;
+    an aggregate over a relationship of any other type is not aggregatable
   - `{:query_aggregate, :list}` / `{:query_aggregate, :first}` / `{:query_aggregate, :exists}` / `{:query_aggregate, :custom}` - Only COUNT, SUM, AVG, MIN, MAX are supported
   - `{:aggregate, :list}` / `{:aggregate, :first}` / `{:aggregate, :exists}` / `{:aggregate, :custom}` - Only COUNT, SUM, AVG, MIN, MAX are supported
   - `{:aggregate, :unrelated}` - Unrelated aggregates not supported
+  - `{:aggregate_relationship, _}` for a relationship of an unsupported type -
+    The grouped aggregate path serves `belongs_to`, `has_many` and `has_one`;
+    an aggregate over a relationship of any other type is not aggregatable
 
   ## Ash Query Extensions
 
@@ -117,7 +128,11 @@ defmodule AshScylla.DataLayer do
   - Locking is a no-op (use LWT for conditional operations)
   - No complex WHERE clauses on non-primary key columns without secondary indexes
   - Cross-partition aggregates require materialized views
-  - CQL ORDER BY only works on clustering columns within a partition
+  - CQL ORDER BY only works on clustering columns within a partition, so a
+    keyset-paginated read has to restrict the partition key
+  - An offset is refused: ScyllaDB has no `OFFSET` clause
+  - `SUM`, `AVG`, `MIN` and `MAX` have to name the field they are computed
+    over — CQL has no `SUM(*)`
 
   ## Filtering with LIKE (`contains` / `starts_with` / `ends_with`)
 
@@ -144,12 +159,17 @@ defmodule AshScylla.DataLayer do
 
   alias Ash.Actions.Helpers.Bulk
   alias Ash.Error.Changes.StaleRecord
+  alias Ash.Resource.Identity
   alias Ash.Resource.Info
   alias Ash.Type.UUID
+  alias AshScylla.DataLayer.Aggregates
   alias AshScylla.DataLayer.Batch
   alias AshScylla.DataLayer.Dsl
   alias AshScylla.DataLayer.FilterValidator
+  alias AshScylla.DataLayer.Keyset
   alias AshScylla.DataLayer.QueryBuilder
+  alias AshScylla.DataLayer.QueryOptimizer
+  alias AshScylla.DataLayer.Resolution
   alias AshScylla.DataLayer.Types
   alias AshScylla.Error.ScyllaError
   alias AshScylla.Identifier
@@ -249,7 +269,7 @@ defmodule AshScylla.DataLayer do
   def can?(_resource_or_dsl, :lock), do: false
 
   @impl Ash.DataLayer
-  def can?(_resource_or_dsl, {:filter_expr, _}), do: true
+  def can?(_resource_or_dsl, {:filter_expr, expr}), do: QueryBuilder.supported_filter_expr?(expr)
 
   @impl Ash.DataLayer
   def can?(_resource_or_dsl, {:sort, _}), do: true
@@ -344,8 +364,36 @@ defmodule AshScylla.DataLayer do
   def can?(_resource_or_dsl, {:exists, :unrelated}), do: false
 
   @impl Ash.DataLayer
-  def can?(_resource_or_dsl, {:aggregate_relationship, _relationship}) do
-    true
+  def can?(resource_or_dsl, :multitenancy) do
+    # The data layer isolates a tenant by an attribute of the row, by the
+    # keyspace the statement is issued against, or — for the `:context`
+    # strategy — by surfacing the tenant in the execution context so that the
+    # application can isolate it some other way.
+    #
+    # A resource that declares no strategy is not multitenant at all, so the
+    # capability is not claimed for it.
+    if is_atom(resource_or_dsl) and Info.resource?(resource_or_dsl) do
+      case effective_multitenancy_strategy(resource_or_dsl) do
+        nil -> false
+        strategy -> strategy in [:context, :attribute, :keyspace]
+      end
+    else
+      true
+    end
+  end
+
+  @impl Ash.DataLayer
+  def can?(_resource_or_dsl, {:aggregate_relationship, relationship}) do
+    # The relationship aggregate is computed with a single grouped statement
+    # over the related table, which serves the relationship types whose
+    # foreign key can be compared with the read's own keys. A relationship of
+    # any other type is not aggregatable, and saying so here means Ash
+    # refuses the declaration instead of building an aggregate that cannot be
+    # computed.
+    case relationship do
+      %{type: type} when is_atom(type) -> Aggregates.supported_relationship?(relationship)
+      _other -> true
+    end
   end
 
   @impl Ash.DataLayer
@@ -380,13 +428,13 @@ defmodule AshScylla.DataLayer do
 
   @impl Ash.DataLayer
   @spec resource_to_query(Ash.Resource.t(), Ash.Domain.t()) :: t()
-  def resource_to_query(resource, _domain) do
+  def resource_to_query(resource, domain) do
     # Use the fully-qualified table (keyspace.table) so read queries carry the
     # keyspace explicitly. This is required for Xandra.Cluster (and for
     # connections whose startup `USE` was not applied), where an unqualified
     # table name relies on a session keyspace that only exists on a single
     # pooled connection.
-    table = qualified_table(resource)
+    table = qualified_table(resource, domain)
 
     %Query{
       resource: resource,
@@ -403,7 +451,8 @@ defmodule AshScylla.DataLayer do
 
     changeset
     |> changeset_to_insert_attrs(resource)
-    |> do_insert(resource, repo)
+    |> apply_tenant(changeset, resource)
+    |> do_insert(resource, repo, changeset.tenant)
   end
 
   @impl Ash.DataLayer
@@ -420,14 +469,31 @@ defmodule AshScylla.DataLayer do
   @spec prefer_transaction?(Ash.Resource.t()) :: boolean()
   def prefer_transaction?(resource) do
     # ScyllaDB supports lightweight transactions (LWT) but not full ACID transactions.
-    # Only prefer transaction mode when LWT is enabled.
-    Dsl.lwt(resource) == true
+    # Only prefer transaction mode when LWT is enabled — and when the repository
+    # does not disable lightweight transactions.
+    Dsl.lwt(resource) == true and not repo_flag?(resource, :disable_lwt?)
   end
 
   @impl Ash.DataLayer
   @spec prefer_transaction_for_atomic_updates?(Ash.Resource.t()) :: boolean()
   def prefer_transaction_for_atomic_updates?(resource) do
-    Dsl.lwt(resource) == true
+    Dsl.lwt(resource) == true and not repo_flag?(resource, :disable_lwt?) and
+      not repo_flag?(resource, :disable_atomic_actions?)
+  end
+
+  # Reads a switch the repository configures (`disable_lwt?`,
+  # `disable_atomic_actions?`).
+  @spec repo_flag?(module(), atom()) :: boolean()
+  defp repo_flag?(resource, flag) do
+    case repo_for(resource) do
+      repo when is_atom(repo) ->
+        if function_exported?(repo, flag, 0), do: apply(repo, flag, []) == true, else: false
+
+      _ ->
+        false
+    end
+  rescue
+    _ -> false
   end
 
   @impl Ash.DataLayer
@@ -481,13 +547,25 @@ defmodule AshScylla.DataLayer do
     # Validate filters to prevent ALLOW FILTERING anti-pattern
     FilterValidator.validate_filters(resource, filters)
 
-    # Build the optimized query with filters, sorts, limit, offset
-    case QueryBuilder.build_optimized_query(data_layer_query) do
-      {:error, {:unknown_filter, unknown}} ->
-        unknown_filter_error!(unknown)
+    # Validate EXISTS filters: they name a column, and an unknown column
+    # would otherwise reach the server as an unhelpful "unconfigured column".
+    FilterValidator.validate_exists_filters(resource, filters)
 
-      {:ok, {query, params}} ->
-        execute_single_query(data_layer_query, resource, {query, params})
+    # Resolve the keyset cursor (when the read is paginated by one) into the
+    # clause that selects the rows on the requested side of it.
+    with {:ok, data_layer_query} <- apply_keyset(data_layer_query, resource) do
+      # A paginated read asks for one row more than the page holds, so that
+      # it can tell whether the page it returns is the last one.
+      data_layer_query = fetch_one_more(data_layer_query)
+
+      # Build the optimized query with filters, sorts, limit, offset
+      case QueryBuilder.build_optimized_query(data_layer_query) do
+        {:error, {:unknown_filter, unknown}} ->
+          unknown_filter_error!(unknown)
+
+        {:ok, {query, params}} ->
+          execute_single_query(data_layer_query, resource, {query, params})
+      end
     end
   rescue
     e in [AshScylla.Error] ->
@@ -518,16 +596,118 @@ defmodule AshScylla.DataLayer do
       handle_result({:error, e})
   end
 
+  # Resolves the keyset cursor of a paginated read into the clause that
+  # selects the rows on the requested side of it.
+  #
+  # A read that carries no cursor is returned unchanged.
+  @spec apply_keyset(t(), Ash.Resource.t()) :: {:ok, t()} | {:error, term()}
+  defp apply_keyset(%Query{keyset: nil} = data_layer_query, _resource),
+    do: {:ok, data_layer_query}
+
+  # The first page of a paginated read carries no cursor. Its rows still have
+  # to come back in order, which means the partition key has to be restricted
+  # by the query itself.
+  defp apply_keyset(%Query{keyset: %{cursor: nil}, filters: filters} = data_layer_query, resource) do
+    with :ok <- ensure_pagination_mode(resource),
+         :ok <- ensure_partition_restricted(resource, filters) do
+      {:ok, %{data_layer_query | keyset_clause: nil}}
+    else
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp apply_keyset(%Query{keyset: keyset, sorts: sorts} = data_layer_query, resource) do
+    with :ok <- ensure_pagination_mode(resource),
+         {:ok, clause} <- Keyset.resolve(keyset, resource, sorts) do
+      {:ok, %{data_layer_query | keyset_clause: clause}}
+    else
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  # A resource that declares the `:offset` pagination mode cannot be paginated
+  # by a keyset: ScyllaDB has no `OFFSET` clause.
+  #
+  # The mode a resource declares is honoured — a read that cannot be paginated
+  # the way the resource asks for is refused, rather than paginated in a way
+  # the resource did not ask for.
+  @spec ensure_pagination_mode(module()) :: :ok | {:error, term()}
+  defp ensure_pagination_mode(resource) do
+    case Dsl.pagination(resource) do
+      :offset ->
+        {:error,
+         AshScylla.Error.exception(
+           message:
+             "#{inspect(resource)} declares the `:offset` pagination mode, but ScyllaDB has no " <>
+               "`OFFSET` clause: a read of it cannot be paginated by an offset. Declare the " <>
+               "`:token` pagination mode and read the pages with a keyset cursor."
+         )}
+
+      _other ->
+        :ok
+    end
+  end
+
+  # ScyllaDB can only order the rows of a single partition: the partition key
+  # has to be restricted by an equality (or an IN). A cursor restricts the
+  # partition it belongs to, so only the first page of a paginated read needs
+  # the query to do it.
+  #
+  # A read that cannot be ordered is refused with an explicit error rather
+  # than answered with a page whose rows are in an arbitrary order — which
+  # would repeat and skip rows from one page to the next.
+  @spec ensure_partition_restricted(Ash.Resource.t(), list()) :: :ok | {:error, term()}
+  defp ensure_partition_restricted(resource, filters) do
+    case Keyset.partition_key_restricted?(resource, filters) do
+      true ->
+        :ok
+
+      false ->
+        {:error,
+         AshScylla.Error.exception(
+           message:
+             "A keyset-paginated read of #{inspect(resource)} cannot be ordered. " <>
+               "ScyllaDB can only order the rows of a single partition, so the partition key " <>
+               "has to be restricted by an equality (or an IN) — by a filter on the query, " <>
+               "or by the partition key of the cursor. The first page of a paginated read " <>
+               "has no cursor, so the query itself has to restrict " <>
+               "#{inspect(Dsl.partition_key(resource))}."
+         )}
+    end
+  end
+
+  # A paginated read asks the server for one row more than the page holds.
+  # The extra row is what tells the page that more rows follow it, so that
+  # the cursor of the page can be handed to the client.
+  @spec fetch_one_more(t()) :: t()
+  defp fetch_one_more(%Query{keyset: nil} = data_layer_query), do: data_layer_query
+
+  defp fetch_one_more(%Query{limit: limit} = data_layer_query) when is_integer(limit) do
+    %{data_layer_query | limit: limit + 1}
+  end
+
+  defp fetch_one_more(data_layer_query), do: data_layer_query
+
   defp execute_single_query(data_layer_query, resource, {query, params}) do
-    %Query{repo: repo, table: table, tenant: tenant, filters: filters, sorts: sorts} =
-      data_layer_query
+    %Query{
+      repo: repo,
+      table: table,
+      filters: filters,
+      sorts: sorts,
+      limit: limit,
+      keyset: keyset
+    } = data_layer_query
+
+    # The page holds `page_limit` rows; the statement asks for one more, so
+    # that the page can tell whether it is the last one.
+    page_limit = page_limit(limit, keyset)
 
     # Detect if ORDER BY was dropped due to secondary index scan
     order_dropped? =
       resource != nil and sorts != [] and sorts != nil and
         QueryBuilder.secondary_index_scan?(resource, filters)
 
-    opts = build_query_opts(resource, tenant)
+    opts = build_query_opts(resource, data_layer_query)
 
     Logger.debug(fn -> "AshScylla: Executing run_query on #{table}" end)
     Logger.debug(fn -> "AshScylla: Final query: #{inspect(query)}" end)
@@ -535,31 +715,132 @@ defmodule AshScylla.DataLayer do
 
     result =
       Telemetry.span(resource, :read, query, fn ->
-        case repo.query(query, params, opts) do
-          {:ok, %Xandra.Page{content: content, columns: columns}} when columns != nil ->
-            rows = content || []
-            names = column_names(columns)
+        case fetch_all_rows(repo, query, params, opts, limit) do
+          {:ok, rows, columns} ->
+            names = if is_list(columns), do: column_names(columns), else: nil
             records = Enum.map(rows, &to_ash_record(&1, resource, names))
             records = maybe_apply_in_memory_sort(records, sorts, order_dropped?)
-            {:ok, records}
-
-          {:ok, %Xandra.Page{content: content}} ->
-            rows = content || []
-            records = Enum.map(rows, &to_ash_record(&1, resource))
-            records = maybe_apply_in_memory_sort(records, sorts, order_dropped?)
-            {:ok, records}
+            {records, more?} = split_at_limit(records, page_limit)
+            {:ok, records, more?}
 
           error ->
             handle_result(error)
         end
       end)
 
-    with {:ok, records} <- result do
-      %Query{context: context} = data_layer_query
-      aggregates = Map.get(context, :aggregates, [])
-      records = apply_calculations(records, context)
-      records = attach_aggregates(records, aggregates, resource, repo, opts)
-      {:ok, records}
+    case result do
+      {:ok, records, more?} ->
+        %Query{context: context, keyset: keyset, sorts: sorts} = data_layer_query
+        aggregates = Map.get(context, :aggregates, [])
+        records = apply_calculations(records, context, resource)
+        records = attach_aggregates(records, aggregates, resource, repo, opts)
+        records = attach_keyset_cursors(records, keyset, sorts, resource, more?)
+        {:ok, records}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  # The number of rows a page holds, as opposed to the number of rows the
+  # statement asks for. A paginated read fetches one row more than the page
+  # holds, so that it can tell whether the page is the last one.
+  @spec page_limit(pos_integer() | nil, term()) :: pos_integer() | nil
+  defp page_limit(limit, _keyset), do: limit
+
+  # Splits the fetched rows into the page and the answer to "are there more
+  # rows after this page?".
+  #
+  # A paginated read asks the server for one row more than the page holds,
+  # so the extra row is what tells the page that it is not the last one.
+  @spec split_at_limit(list(), pos_integer() | nil) :: {list(), boolean()}
+  defp split_at_limit(records, nil), do: {records, false}
+
+  defp split_at_limit(records, limit) when is_integer(limit) and limit >= 0 do
+    if length(records) > limit do
+      {Enum.take(records, limit), true}
+    else
+      {records, false}
+    end
+  end
+
+  defp split_at_limit(records, _limit), do: {records, false}
+
+  # Attaches the cursor of each record to the record's metadata.
+  #
+  # Ash builds the cursor of a page from the metadata of its records, so a
+  # data layer that paginates by keyset has to provide it. The cursor of the
+  # *last* record of a page is what tells Ash whether the page is the last
+  # one, so that record only carries a cursor when there are more rows on the
+  # side the page was read from.
+  @spec attach_keyset_cursors(list(), term(), list(), Ash.Resource.t(), boolean()) :: list()
+  defp attach_keyset_cursors([], _keyset, _sorts, _resource, _more?), do: []
+
+  defp attach_keyset_cursors(records, _keyset, sorts, resource, more?) do
+    # The cursor encodes the values of the *sorted* columns, so it has to be
+    # built from the query's sort — the same sort the cursor was decoded
+    # against.
+    sort_pairs = Keyset.sort_pairs(sorts, resource)
+
+    records = Ash.Page.Keyset.data_with_keyset(records, resource, sort_pairs)
+
+    if more? do
+      records
+    else
+      drop_last_cursor(records)
+    end
+  end
+
+  # Removes the cursor of the last record of a page.
+  #
+  # A page that has no more rows after it is the last page, and Ash reads the
+  # cursor of the last record as the answer to "are there more rows?".
+  @spec drop_last_cursor(list()) :: list()
+  defp drop_last_cursor(records) do
+    case List.pop_at(records, -1) do
+      {nil, _rest} ->
+        records
+
+      {record, rest} ->
+        metadata = Map.get(record, :__metadata__, %{})
+        rest ++ [Map.put(record, :__metadata__, Map.delete(metadata, :keyset))]
+    end
+  end
+
+  # Fetches every row the statement matches.
+  #
+  # A read must observe the complete result set: CQL's `LIMIT` applies to the
+  # statement, not to the page the driver happens to receive, so a result that
+  # spans several server pages used to be truncated at the first one. The
+  # page-draining path (`AshScylla.Connection.query_all/4`) follows every
+  # page instead.
+  #
+  # A repository that does not implement `query_all/3` (a test double, for
+  # instance) still works — it simply returns the single page it produces.
+  @spec fetch_all_rows(module(), String.t(), list(), keyword(), pos_integer() | nil) ::
+          {:ok, list(), list() | nil} | {:error, term()}
+  defp fetch_all_rows(repo, query, params, opts, limit) do
+    if function_exported?(repo, :query_all, 3) do
+      opts = if is_integer(limit), do: Keyword.put(opts, :max_rows, limit), else: opts
+
+      case repo.query_all(query, params, opts) do
+        {:ok, %{rows: rows} = page} when is_list(rows) ->
+          {:ok, rows, Map.get(page, :columns)}
+
+        {:ok, rows} when is_list(rows) ->
+          {:ok, rows, nil}
+
+        {:error, _} = error ->
+          error
+      end
+    else
+      case repo.query(query, params, opts) do
+        {:ok, %Xandra.Page{content: content, columns: columns}} ->
+          {:ok, content || [], columns}
+
+        {:error, _} = error ->
+          error
+      end
     end
   end
 
@@ -638,7 +919,34 @@ defmodule AshScylla.DataLayer do
     {:ok, %{data_layer_query | limit: limit}}
   end
 
-  # offset callback removed — CQL doesn't support OFFSET
+  @impl Ash.DataLayer
+  @spec offset(t(), non_neg_integer() | nil, Ash.Resource.t()) :: {:ok, t()} | {:error, term()}
+  def offset(data_layer_query, offset, _resource) when offset in [nil, 0] do
+    # An offset of zero is the same as no offset at all: the first page of
+    # the result set.
+    {:ok, data_layer_query}
+  end
+
+  def offset(_data_layer_query, offset, resource) do
+    mode = if resource, do: Dsl.pagination(resource), else: nil
+
+    raise AshScylla.Error,
+      message:
+        "AshScylla: OFFSET #{inspect(offset)} is not supported — ScyllaDB/Cassandra has " <>
+          "no OFFSET clause, so an offset could not be applied to the statement. Use " <>
+          "keyset pagination instead: read a page with a `limit` and pass the cursor of " <>
+          "the last record back as `after:` (or `before:`) to read the next (or previous) one." <>
+          declared_pagination_mode(mode)
+  end
+
+  # A note about the pagination mode the resource declares, for the error that
+  # refuses an offset.
+  @spec declared_pagination_mode(atom() | nil) :: String.t()
+  defp declared_pagination_mode(nil), do: ""
+
+  defp declared_pagination_mode(mode) do
+    " The resource declares the `#{inspect(mode)}` pagination mode."
+  end
 
   # ============================================================================
   # Optional Callbacks - Select
@@ -660,14 +968,30 @@ defmodule AshScylla.DataLayer do
     if is_nil(resource) do
       {:ok, %{data_layer_query | tenant: tenant}}
     else
-      strategy = Info.multitenancy_strategy(resource)
-
-      case strategy do
+      case effective_multitenancy_strategy(resource) do
         :context ->
-          {:ok, %{data_layer_query | tenant: tenant}}
+          # The tenant is not a row-level attribute; it is surfaced in the
+          # execution context so that a deployment which separates the tenants
+          # some other way — by keyspace, for instance — can select on it.
+          {:ok,
+           %{
+             data_layer_query
+             | tenant: tenant,
+               context: Map.put(data_layer_query.context || %{}, :tenant, tenant)
+           }}
+
+        :keyspace ->
+          # The tenant selects the keyspace the statements are issued against.
+          {:ok,
+           %{
+             data_layer_query
+             | tenant: tenant,
+               table: qualified_table(resource, nil, tenant),
+               context: Map.put(data_layer_query.context || %{}, :tenant, tenant)
+           }}
 
         :attribute ->
-          attribute = Info.multitenancy_attribute(resource)
+          attribute = multitenancy_attribute(resource)
 
           if attribute do
             filter(
@@ -679,19 +1003,99 @@ defmodule AshScylla.DataLayer do
             {:ok, %{data_layer_query | tenant: tenant}}
           end
 
-        nil ->
+        _other ->
           {:ok, %{data_layer_query | tenant: tenant}}
       end
     end
   end
 
+  # The multitenancy strategy a resource declares.
+  #
+  # The data layer's own `scylla` declaration wins — it is the only way to
+  # declare the `:keyspace` strategy, which Ash's own multitenancy DSL does
+  # not know about.
+  @spec effective_multitenancy_strategy(module()) :: atom() | nil
+  def effective_multitenancy_strategy(resource) do
+    case Dsl.multitenancy(resource) do
+      %{strategy: strategy} -> strategy
+      _ -> Info.multitenancy_strategy(resource)
+    end
+  end
+
+  # The attribute a resource isolates its rows by.
+  @spec multitenancy_attribute(module()) :: atom() | nil
+  def multitenancy_attribute(resource) do
+    case Dsl.multitenancy(resource) do
+      %{attribute: attribute} when not is_nil(attribute) -> attribute
+      _ -> Info.multitenancy_attribute(resource)
+    end
+  end
+
   @impl Ash.DataLayer
   @spec set_context(Ash.Resource.t(), t(), map()) :: {:ok, t()}
-  def set_context(_resource, data_layer_query, context) do
+  def set_context(resource, data_layer_query, context) do
     %Query{context: existing} = data_layer_query
     merged = Map.merge(existing || %{}, context)
-    {:ok, %{data_layer_query | context: merged}}
+
+    # Ash puts the requested keyset cursor into the query context
+    # (`context.data_layer.keyset_opts`) when it delegates keyset pagination
+    # to the data layer. The cursor is picked up here so that the query
+    # struct carries it — and its direction — for the rest of the pipeline.
+    #
+    # A paginated read that carries no cursor is picked up as well: its rows
+    # still have to come back in order, so the data layer has to know that the
+    # read is a paginated one.
+    keyset = Keyset.from_context(merged)
+
+    # The columns an aggregate read is grouped by. A grouped aggregate read
+    # asks for one result per group, so the grouping is part of the statement
+    # the query builder builds.
+    group_by = Map.get(merged, :group_by)
+
+    data_layer_query = %{
+      data_layer_query
+      | context: merged,
+        keyset: keyset,
+        group_by: normalize_group_by(group_by)
+    }
+
+    # A resource whose tenants are separated by keyspace: the tenant selects
+    # the keyspace the statements are issued against. Ash only hands the
+    # tenant to `set_tenant/3` for the strategies it knows about, so the
+    # tenant is taken from the query's context here.
+    apply_keyspace_tenant(resource, data_layer_query, merged)
   end
+
+  # Applies the tenant of a request to a resource whose tenants are separated
+  # by keyspace.
+  @spec apply_keyspace_tenant(term(), t(), map()) :: {:ok, t()}
+  defp apply_keyspace_tenant(resource, data_layer_query, context) do
+    with true <- not is_nil(resource),
+         :keyspace <- effective_multitenancy_strategy(resource),
+         tenant when not is_nil(tenant) <- tenant_from_context(context) do
+      {:ok,
+       %{
+         data_layer_query
+         | tenant: tenant,
+           table: qualified_table(resource, nil, tenant),
+           context: Map.put(data_layer_query.context || %{}, :tenant, tenant)
+       }}
+    else
+      _other -> {:ok, data_layer_query}
+    end
+  end
+
+  # The tenant of a request, as the query's context carries it.
+  @spec tenant_from_context(map()) :: term()
+  defp tenant_from_context(context) do
+    get_in(context, [:private, :tenant])
+  end
+
+  # The grouping of an aggregate read: a list of columns.
+  @spec normalize_group_by(term()) :: list(atom()) | nil
+  defp normalize_group_by(nil), do: nil
+  defp normalize_group_by(group_by) when is_list(group_by), do: group_by
+  defp normalize_group_by(group_by), do: List.wrap(group_by)
 
   @impl Ash.DataLayer
   @spec transform_query(Ash.Query.t()) :: Ash.Query.t()
@@ -699,6 +1103,12 @@ defmodule AshScylla.DataLayer do
     # Apply base_filter from DSL configuration if present
     resource = query.resource
     base_filter = Dsl.base_filter(resource)
+
+    # The base filter constrains every read of the resource, so it has to be
+    # queryable in the same way as any other filter. Validating it here
+    # means a resource that declares an unindexed base filter fails with an
+    # actionable message instead of silently scanning.
+    FilterValidator.validate_base_filter(resource)
 
     query =
       if base_filter do
@@ -783,9 +1193,42 @@ defmodule AshScylla.DataLayer do
   @impl Ash.DataLayer
   @spec upsert(Ash.Resource.t(), Ash.Changeset.t(), list(atom), Ash.Resource.Identity.t() | nil) ::
           {:ok, Ash.Resource.t()} | {:error, term()}
-  def upsert(resource, changeset, fields, _identity) do
-    upsert(resource, changeset, fields)
+  def upsert(resource, changeset, fields, identity) do
+    # The identity names the columns that identify the row the upsert
+    # matches. CQL's conditional insert can only match on the primary key, so
+    # an identity that names other columns is refused rather than silently
+    # matched on the primary key instead.
+    case identity_fields(identity) do
+      nil ->
+        upsert(resource, changeset, fields)
+
+      fields ->
+        primary_key = Info.primary_key(resource)
+
+        if Enum.sort(fields) == Enum.sort(primary_key) do
+          repo = repo(resource)
+          attrs = changeset_to_insert_attrs(changeset, resource)
+          do_upsert(attrs, changeset, resource, repo, fields: fields, identity: identity)
+        else
+          raise AshScylla.Error,
+            message:
+              "The identity #{inspect(identity.name)} of #{inspect(resource)} names " <>
+                "the columns #{inspect(fields)}, but a ScyllaDB upsert can only match on the " <>
+                "primary key #{inspect(primary_key)}. Declare the identity over the primary " <>
+                "key, or use a plain upsert."
+        end
+    end
   end
+
+  # The columns an identity names.
+  #
+  # Ash resolves the identity for a request into an `Ash.Resource.Identity`
+  # struct, which carries the identity's columns in `:keys`. A value that is
+  # not such an identity names no columns, and the upsert falls back to the
+  # plain path.
+  @spec identity_fields(Ash.Resource.Identity.t() | nil) :: list(atom()) | nil
+  defp identity_fields(%Identity{keys: keys}) when is_list(keys) and keys != [], do: keys
+  defp identity_fields(_identity), do: nil
 
   @impl Ash.DataLayer
   @spec source(Ash.Resource.t()) :: String.t()
@@ -814,43 +1257,7 @@ defmodule AshScylla.DataLayer do
   @doc false
   @spec resolve_table_name(module()) :: String.t()
   def resolve_table_name(resource) do
-    case Dsl.table(resource) do
-      nil ->
-        segments = Module.split(resource)
-
-        # Check if resource has a domain (real app resource vs test resource)
-        name =
-          if Info.domain(resource) do
-            # Use last two segments (domain_resource) to avoid collisions
-            # e.g. Games.Stats -> "games_stats", OfflineGame.Stats -> "offline_game_stats"
-            segments
-            |> Enum.take(-2)
-            |> Enum.map_join("_", &Macro.underscore/1)
-          else
-            # No domain (test resources, etc.) — use just the last segment
-            segments
-            |> List.last()
-            |> Macro.underscore()
-          end
-
-        # Fall back to @table attribute if it exists (safe for compiled modules)
-        table_attr =
-          try do
-            Module.get_attribute(resource, :table)
-          rescue
-            ArgumentError -> nil
-          end
-
-        case table_attr do
-          nil -> name
-          "" -> name
-          table -> to_string(table)
-        end
-
-      dsl_table ->
-        to_string(dsl_table)
-    end
-    |> QueryBuilder.cql_identifier()
+    Resolution.table_name(resource, Info.domain(resource))
   end
 
   # ============================================================================
@@ -862,8 +1269,8 @@ defmodule AshScylla.DataLayer do
           {:ok, [Ash.Resource.t()]} | {:error, term()}
   def update_query(data_layer_query, changeset, resource, _opts) do
     repo = repo(resource)
-    opts = build_opts(resource)
-    sanitized_table = qualified_table(resource)
+    opts = build_opts(resource, changeset.tenant, :update)
+    sanitized_table = qualified_table(resource, nil, changeset.tenant)
     attrs = changeset_to_update_attrs(changeset, resource)
 
     {set_clauses, set_values} = build_set_clauses(attrs, resource)
@@ -881,10 +1288,15 @@ defmodule AshScylla.DataLayer do
 
           run_query(data_layer_query, resource)
         else
+          # A write applies the time-to-live the resource declares, so an
+          # update gives the row a fresh one.
+          ttl = Dsl.ttl(resource)
+
           query =
             IO.iodata_to_binary([
               "UPDATE ",
               sanitized_table,
+              if(ttl, do: [" USING TTL ", to_string(ttl)], else: []),
               " SET ",
               Enum.join(set_clauses, ", "),
               " WHERE ",
@@ -905,8 +1317,8 @@ defmodule AshScylla.DataLayer do
           :ok | {:error, term()}
   def destroy_query(data_layer_query, changeset, _opts, resource) do
     repo = repo(resource)
-    opts = build_opts(resource)
-    sanitized_table = qualified_table(resource)
+    opts = build_opts(resource, changeset.tenant, :destroy)
+    sanitized_table = qualified_table(resource, nil, changeset.tenant)
 
     %Query{filters: filters} = data_layer_query
 
@@ -944,10 +1356,12 @@ defmodule AshScylla.DataLayer do
     all_pk? = Enum.all?(distinct_columns, &(&1 in pk_columns))
 
     if all_pk? do
-      # Store distinct columns in the query struct via the select field
-      %Query{select: existing_select} = data_layer_query
-      select = ((existing_select || []) ++ distinct_columns) |> Enum.uniq()
-      {:ok, %{data_layer_query | select: select}}
+      # The distinct columns are stored in their own field: the query builder
+      # turns them into a `SELECT DISTINCT`, which is a different statement
+      # from a plain `SELECT` of the same columns.
+      %Query{distinct: existing} = data_layer_query
+      distinct = ((existing || []) ++ distinct_columns) |> Enum.uniq()
+      {:ok, %{data_layer_query | distinct: distinct}}
     else
       {:error,
        ScyllaError.from_error(
@@ -985,10 +1399,17 @@ defmodule AshScylla.DataLayer do
   @spec add_aggregate(t(), Ash.Query.Aggregate.t(), Ash.Resource.t()) ::
           {:ok, t()} | {:error, term()}
   def add_aggregate(data_layer_query, aggregate, _resource) do
-    # Store aggregate info in the query struct for run_aggregate_query
+    # The aggregate is stored on the query struct — where the query builder
+    # picks it up — and in the context, where the read path finds it again.
     %Query{context: context} = data_layer_query
     aggregates = Map.get(context, :aggregates, [])
-    {:ok, %{data_layer_query | context: Map.put(context, :aggregates, [aggregate | aggregates])}}
+
+    {:ok,
+     %{
+       data_layer_query
+       | context: Map.put(context, :aggregates, [aggregate | aggregates]),
+         aggregates: [aggregate | data_layer_query.aggregates]
+     }}
   end
 
   @impl Ash.DataLayer
@@ -997,21 +1418,49 @@ defmodule AshScylla.DataLayer do
   def add_aggregates(data_layer_query, aggregates, _resource) do
     %Query{context: context} = data_layer_query
     existing = Map.get(context, :aggregates, [])
-    {:ok, %{data_layer_query | context: Map.put(context, :aggregates, aggregates ++ existing)}}
+
+    {:ok,
+     %{
+       data_layer_query
+       | context: Map.put(context, :aggregates, aggregates ++ existing),
+         aggregates: aggregates ++ data_layer_query.aggregates
+     }}
   end
 
   @impl Ash.DataLayer
   @spec run_aggregate_query(t(), [Ash.Query.Aggregate.t()], Ash.Resource.t()) ::
           {:ok, map()} | {:error, term()}
   def run_aggregate_query(data_layer_query, aggregates, resource) do
-    %Query{filters: filters} = data_layer_query
+    %Query{filters: filters, group_by: group_by} = data_layer_query
 
+    # An aggregate reads a column, so that column has to be queryable —
+    # otherwise the statement would need ALLOW FILTERING.
+    case validate_aggregates(resource, aggregates) do
+      {:error, reason} ->
+        {:error, reason}
+
+      :ok ->
+        do_run_aggregate_query(filters, aggregates, resource, group_by)
+    end
+  end
+
+  # The validator raises; the callback contract is `{:error, term()}`, so the
+  # error is converted here rather than escaping the callback.
+  defp validate_aggregates(resource, aggregates) do
+    FilterValidator.validate_aggregate_filters(resource, aggregates)
+    :ok
+  rescue
+    e in AshScylla.Error -> {:error, e}
+  end
+
+  defp do_run_aggregate_query(filters, aggregates, resource, group_by) do
     ctx = %{
       table: qualified_table(resource),
       filters: filters,
       resource: resource,
       repo: repo(resource),
-      opts: build_opts(resource)
+      opts: build_opts(resource),
+      group_by: group_by
     }
 
     case aggregate_where_clause(filters, resource) do
@@ -1046,12 +1495,79 @@ defmodule AshScylla.DataLayer do
   end
 
   defp run_single_aggregate(aggregate, ctx) do
+    case ctx.group_by do
+      nil -> run_ungrouped_aggregate(aggregate, ctx)
+      group_by -> run_grouped_aggregate(aggregate, ctx, group_by)
+    end
+  end
+
+  defp run_ungrouped_aggregate(aggregate, ctx) do
     case build_aggregate_query(aggregate, ctx.table, ctx.where_clause, ctx.resource, ctx.filters) do
       {:error, reason} ->
         handle_result({:error, reason})
 
       {query, params} ->
         query_aggregate_value(ctx.repo, query, ctx.where_params ++ params, aggregate, ctx.opts)
+    end
+  end
+
+  # A grouped aggregate read returns one result per group, each computed over
+  # that group's rows.
+  defp run_grouped_aggregate(aggregate, ctx, group_by) do
+    {query, params} =
+      build_grouped_aggregate_query(
+        aggregate,
+        ctx.table,
+        ctx.where_clause,
+        ctx.resource,
+        group_by
+      )
+
+    query_grouped_aggregate_value(
+      ctx.repo,
+      query,
+      ctx.where_params ++ params,
+      aggregate,
+      ctx.opts,
+      group_by
+    )
+  end
+
+  defp build_grouped_aggregate_query(aggregate, table, where_clause, resource, group_by) do
+    group_columns = Enum.map_join(group_by, ", ", &QueryBuilder.cql_identifier/1)
+    cql_field = Aggregates.aggregate_field_to_cql(aggregate, resource)
+
+    query =
+      IO.iodata_to_binary([
+        "SELECT ",
+        group_columns,
+        ", ",
+        cql_field,
+        " FROM ",
+        table,
+        if(where_clause != "", do: [" WHERE ", where_clause], else: []),
+        " GROUP BY ",
+        group_columns
+      ])
+
+    {query, []}
+  end
+
+  defp query_grouped_aggregate_value(repo, query, params, aggregate, opts, group_by) do
+    case repo.query(query, params, opts) do
+      {:ok, %Xandra.Page{content: content}} when is_list(content) ->
+        rows =
+          Enum.map(content, fn row ->
+            {group_values, [value]} = Enum.split(row, length(group_by))
+            group = group_by |> Enum.zip(group_values) |> Map.new()
+
+            Map.put(group, aggregate.name, value)
+          end)
+
+        {:ok, rows}
+
+      {:error, error} ->
+        handle_result({:error, error})
     end
   end
 
@@ -1071,15 +1587,56 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec calculate(t(), Ash.Query.Calculation.t(), Ash.Resource.t()) ::
+  @spec add_calculation(t(), Ash.Query.Calculation.t(), Ash.Expr.t(), Ash.Resource.t()) ::
           {:ok, t()} | {:error, term()}
-  def calculate(data_layer_query, calculation, _resource) do
-    # Expression calculations are done in Elixir post-processing
+  def add_calculation(data_layer_query, calculation, expression, resource) do
+    add_calculations(data_layer_query, [{calculation, expression}], resource)
+  end
+
+  @impl Ash.DataLayer
+  @spec add_calculations(t(), [{Ash.Query.Calculation.t(), Ash.Expr.t()}], Ash.Resource.t()) ::
+          {:ok, t()} | {:error, term()}
+  def add_calculations(data_layer_query, calculations, resource) do
+    # A calculation's expression may only reference attributes the resource
+    # actually has — a typo in an expression would otherwise surface as an
+    # obscure evaluation error.
+    FilterValidator.validate_calculation_filters(
+      resource,
+      Enum.map(calculations, fn {calculation, expression} ->
+        %{name: Map.get(calculation, :name), expression: expression}
+      end)
+    )
+
     %Query{context: context} = data_layer_query
-    calculations = Map.get(context, :calculations, [])
+    existing = Map.get(context, :calculations, [])
 
     {:ok,
-     %{data_layer_query | context: Map.put(context, :calculations, [calculation | calculations])}}
+     %{data_layer_query | context: Map.put(context, :calculations, existing ++ calculations)}}
+  end
+
+  @impl Ash.DataLayer
+  @spec calculate(Ash.Resource.t(), list(Ash.Expr.t()), map()) ::
+          {:ok, list(term())} | {:error, term()}
+  def calculate(resource, expressions, context) do
+    # CQL cannot evaluate an arbitrary Ash expression, so a calculation that
+    # the data layer is asked for is evaluated in Elixir. The expression
+    # arrives with its references already resolved to the record's values.
+    expressions
+    |> Enum.reduce_while({:ok, []}, fn expression, {:ok, results} ->
+      case Ash.Expr.eval(expression, resource: resource, context: context) do
+        {:ok, result} -> {:cont, {:ok, [result | results]}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:ok, results} -> {:ok, Enum.reverse(results)}
+      {:error, error} -> {:error, error}
+    end
+  rescue
+    # Evaluating an expression can raise (an unresolvable reference, for
+    # instance). The callback contract is `{:ok, list} | {:error, term()}`,
+    # so the failure is returned rather than raised.
+    error -> {:error, error}
   end
 
   # ============================================================================
@@ -1121,57 +1678,19 @@ defmodule AshScylla.DataLayer do
     {query, []}
   end
 
-  defp build_aggregate_query(%{kind: :sum, field: field}, table, where_clause, resource, _filters) do
-    cql_field = resolve_aggregate_field(field, resource)
+  defp build_aggregate_query(%{kind: kind, field: field}, table, where_clause, resource, _filters)
+       when kind in [:sum, :avg, :min, :max] do
+    # CQL has no `SUM(*)`, `AVG(*)`, `MIN(*)` or `MAX(*)`: the aggregate has
+    # to be computed over a concrete field. An aggregate that does not name
+    # one is rejected rather than turned into a statement the server would
+    # refuse — or, worse, into a different aggregate.
+    cql_field = Aggregates.resolve_aggregate_field!(field, kind, resource)
 
     query =
       IO.iodata_to_binary([
-        "SELECT SUM(",
-        cql_field,
-        ") FROM ",
-        table,
-        if(where_clause != "", do: [" WHERE ", where_clause], else: [])
-      ])
-
-    {query, []}
-  end
-
-  defp build_aggregate_query(%{kind: :avg, field: field}, table, where_clause, resource, _filters) do
-    cql_field = resolve_aggregate_field(field, resource)
-
-    query =
-      IO.iodata_to_binary([
-        "SELECT AVG(",
-        cql_field,
-        ") FROM ",
-        table,
-        if(where_clause != "", do: [" WHERE ", where_clause], else: [])
-      ])
-
-    {query, []}
-  end
-
-  defp build_aggregate_query(%{kind: :min, field: field}, table, where_clause, resource, _filters) do
-    cql_field = resolve_aggregate_field(field, resource)
-
-    query =
-      IO.iodata_to_binary([
-        "SELECT MIN(",
-        cql_field,
-        ") FROM ",
-        table,
-        if(where_clause != "", do: [" WHERE ", where_clause], else: [])
-      ])
-
-    {query, []}
-  end
-
-  defp build_aggregate_query(%{kind: :max, field: field}, table, where_clause, resource, _filters) do
-    cql_field = resolve_aggregate_field(field, resource)
-
-    query =
-      IO.iodata_to_binary([
-        "SELECT MAX(",
+        "SELECT ",
+        String.upcase(to_string(kind)),
+        "(",
         cql_field,
         ") FROM ",
         table,
@@ -1209,221 +1728,15 @@ defmodule AshScylla.DataLayer do
   # Relationship Aggregate Support (aggregates do ... end)
   # ============================================================================
 
+  # Attaches the aggregates of a read to the records it returned.
+  #
+  # The aggregates are computed with the grouped path (a single statement for
+  # the whole read) unless the repository asks for the per-record path — see
+  # `AshScylla.DataLayer.Aggregates` for the two paths and the switch between
+  # them.
   @doc false
-  def attach_aggregates(records, [], _resource, _repo, _opts), do: records
-
-  def attach_aggregates(records, _aggregates, _resource, repo, _opts) when is_nil(repo),
-    do: records
-
   def attach_aggregates(records, aggregates, resource, repo, opts) do
-    pkey = Info.primary_key(resource)
-
-    # Compute each record's aggregates concurrently. Relationship aggregates
-    # issue one synchronous ScyllaDB query per record, so a page of N records
-    # would otherwise be N sequential round trips. We parallelize across records
-    # with Task.async_stream (bounded concurrency) to avoid the N+1 latency.
-    max_concurrency = System.schedulers_online()
-
-    {records, _errors} =
-      records
-      |> Task.async_stream(
-        fn record ->
-          pk_values = Map.take(record, pkey)
-
-          agg_values =
-            Enum.reduce(aggregates, %{}, fn aggregate, acc ->
-              case compute_record_aggregate(aggregate, pk_values, resource, repo, opts) do
-                {:ok, value} ->
-                  Map.put(acc, aggregate.name, value)
-
-                :error ->
-                  Map.put(acc, aggregate.name, aggregate.default_value)
-              end
-            end)
-
-          {record, agg_values}
-        end,
-        max_concurrency: max_concurrency,
-        ordered: true,
-        on_timeout: :kill_task
-      )
-      |> Enum.reduce({[], []}, fn
-        {:ok, {record, agg_values}}, {acc_records, acc_errors} ->
-          updated = Map.update!(record, :aggregates, &Map.merge(&1, agg_values))
-          {[updated | acc_records], acc_errors}
-
-        {:exit, reason}, {acc_records, acc_errors} ->
-          # A timed-out/aborted task (on_timeout: :kill_task) surfaces as {:exit, reason}.
-          # Fall back to default aggregate values for the affected record rather than
-          # failing the entire read.
-          {acc_records, [reason | acc_errors]}
-
-        {:error, reason}, {acc_records, acc_errors} ->
-          {acc_records, [reason | acc_errors]}
-      end)
-
-    Enum.reverse(records)
-  end
-
-  defp compute_record_aggregate(aggregate, pk_values, resource, repo, opts) do
-    %{kind: kind, field: field, relationship_path: path, query: agg_query} = aggregate
-
-    if path == [] do
-      # Same-table aggregate: SELECT COUNT(*) FROM table WHERE pk = ?
-      compute_same_table_aggregate(kind, field, resource, repo, opts, pk_values)
-    else
-      # Relationship aggregate: traverse to related table
-      compute_related_table_aggregate(
-        kind,
-        field,
-        path,
-        resource,
-        repo,
-        opts,
-        pk_values,
-        agg_query
-      )
-    end
-  end
-
-  defp compute_same_table_aggregate(kind, field, resource, repo, opts, pk_values) do
-    table = qualified_table(resource)
-    {pk_where, pk_params} = build_pk_where_clause_from_map(pk_values, resource)
-    cql_field = aggregate_field_to_cql(kind, field, resource)
-
-    query =
-      IO.iodata_to_binary([
-        "SELECT ",
-        cql_field,
-        " FROM ",
-        table,
-        " WHERE ",
-        pk_where
-      ])
-
-    case repo.query(query, pk_params, opts) do
-      {:ok, %Xandra.Page{content: [[value]]}} when not is_nil(value) ->
-        {:ok, value}
-
-      _ ->
-        :error
-    end
-  end
-
-  defp compute_related_table_aggregate(
-         kind,
-         field,
-         path,
-         resource,
-         repo,
-         opts,
-         pk_values,
-         _agg_query
-       ) do
-    # Resolve the relationship chain to find the destination resource
-    related = Info.related(resource, path)
-    relationship = Info.relationship(resource, List.first(path))
-
-    related_table = qualified_table(related)
-
-    # Build the WHERE clause for the relationship link
-    # This connects the source record's PK to the related table
-    case relationship.type do
-      :belongs_to ->
-        # Source has the foreign key that references the destination
-        fk_value = Map.get(pk_values, relationship.source_attribute)
-        dest_pkey = Info.primary_key(related)
-
-        if length(dest_pkey) == 1 do
-          [pk_col] = dest_pkey
-          cql_field = aggregate_field_to_cql(kind, field, related)
-
-          query =
-            IO.iodata_to_binary([
-              "SELECT ",
-              cql_field,
-              " FROM ",
-              related_table,
-              " WHERE ",
-              QueryBuilder.cql_identifier(pk_col),
-              " = ?"
-            ])
-
-          case repo.query(query, [fk_value], opts) do
-            {:ok, %Xandra.Page{content: [[value]]}} when not is_nil(value) ->
-              {:ok, value}
-
-            {:ok, %Xandra.Page{content: [[_]]}} ->
-              :error
-
-            _ ->
-              :error
-          end
-        else
-          :error
-        end
-
-      _ ->
-        # Other relationship types (has_many, many_to_many, etc.)
-        # Not yet implemented for per-record aggregation in ScyllaDB
-        :error
-    end
-  end
-
-  defp aggregate_field_to_cql(:count, nil, _resource), do: "COUNT(*)"
-
-  defp aggregate_field_to_cql(kind, field, resource) do
-    cql_field = resolve_aggregate_field(field, resource)
-    kind_str = String.upcase(to_string(kind))
-    "#{kind_str}(#{cql_field})"
-  end
-
-  defp build_pk_where_clause_from_map(pk_values, resource) do
-    pkey = Info.primary_key(resource)
-    attrs = Info.attributes(resource)
-    uuid_fields = uuid_attribute_names(resource)
-    atom_fields = atom_attribute_names(resource)
-
-    clauses =
-      Enum.map(pkey, fn field_name ->
-        value = Map.get(pk_values, field_name)
-        attr = Enum.find(attrs, &(&1.name == field_name))
-        cql_type = attr && resolve_attr_cql_type(attr)
-
-        typed_value =
-          cond do
-            field_name in uuid_fields and is_binary(value) ->
-              # UUID PK: convert the string to its 16-byte binary and tag it as
-              # {"uuid", bin} so Xandra marshals it as a uuid-typed parameter.
-              # A bare binary would otherwise be inferred as text/blob and
-              # rejected by ScyllaDB with "Validation failed for uuid".
-              case Types.uuid_string_to_binary(value) do
-                {:ok, bin} -> {"uuid", bin}
-                _ -> {"uuid", value}
-              end
-
-            field_name in atom_fields and is_atom(value) ->
-              Atom.to_string(value)
-
-            cql_type && cql_type != "text" && is_binary(value) ->
-              value
-
-            true ->
-              wrap_typed(value, field_name, %{field_name => cql_type})
-          end
-
-        {QueryBuilder.cql_identifier(field_name), typed_value}
-      end)
-
-    where =
-      clauses
-      |> Enum.map_join(" AND ", fn {col, _} -> "#{col} = ?" end)
-
-    params =
-      clauses
-      |> Enum.map(fn {_, val} -> val end)
-
-    {where, params}
+    Aggregates.attach(records, aggregates, resource, repo, opts)
   end
 
   @spec build_insert_statement(String.t(), map(), pos_integer() | nil, module()) ::
@@ -1482,12 +1795,15 @@ defmodule AshScylla.DataLayer do
 
   @spec do_upsert(map(), Ash.Changeset.t(), Ash.Resource.t(), module(), keyword()) ::
           {:ok, Ash.Resource.t()} | {:error, term()}
-  defp do_upsert(attrs, changeset, resource, repo, _opts) do
-    opts = build_opts(resource)
+  defp do_upsert(attrs, changeset, resource, repo, opts) do
+    query_opts = build_opts(resource, changeset.tenant, :create)
     ttl = Dsl.ttl(resource)
     lwt? = Dsl.lwt(resource)
 
-    sanitized_table = qualified_table(resource)
+    # The columns the upsert matches the row on.
+    matched_fields = Keyword.get(opts, :fields) || Info.primary_key(resource)
+
+    sanitized_table = qualified_table(resource, nil, changeset.tenant)
 
     {sanitized_fields, values} = build_field_value_pairs(attrs, resource)
 
@@ -1496,9 +1812,11 @@ defmodule AshScylla.DataLayer do
 
     query = insert_query(sanitized_table, sanitized_fields, ttl, lwt_suffix)
 
-    Logger.debug(fn -> "AshScylla: Executing UPSERT: #{query} with params #{inspect(values)}" end)
+    Logger.debug(fn ->
+      "AshScylla: Executing UPSERT matching on #{inspect(matched_fields)}: #{query} with params #{inspect(values)}"
+    end)
 
-    case repo.query(query, values, opts) do
+    case repo.query(query, values, query_opts) do
       {:ok, %Xandra.Page{content: [[true]]}} ->
         {:ok, to_ash_record(attrs, resource)}
 
@@ -1522,37 +1840,76 @@ defmodule AshScylla.DataLayer do
     end
   end
 
-  @spec apply_calculations([Ash.Resource.t()], map()) :: [Ash.Resource.t()]
-  defp apply_calculations(records, %{calculations: calculations}) when is_list(calculations) do
+  # Computes the calculations that were attached to the query and puts their
+  # values on the records.
+  #
+  # Ash hands a data layer the calculations that are part of the query, and
+  # expects the data layer to have computed them by the time the read
+  # returns. CQL cannot evaluate an arbitrary Ash expression, so the
+  # expression is evaluated in Elixir against each record.
+  #
+  # Three shapes are supported:
+  #
+  #   * `{calculation, expression}` — what `add_calculations/3` stores: the
+  #     expression is evaluated against the record.
+  #   * `%{module: module, opts: opts}` — a module-backed calculation, whose
+  #     `calculate/2` is called with the record.
+  #   * `%{expr: fun}` — a function that is called with the record.
+  @spec apply_calculations([Ash.Resource.t()], map(), module()) :: [Ash.Resource.t()]
+  defp apply_calculations(records, %{calculations: calculations}, resource)
+       when is_list(calculations) do
     Enum.map(records, fn record ->
       Enum.reduce(calculations, record, fn calculation, acc ->
-        case calculate_in_memory(calculation, acc) do
-          {:ok, value} -> Map.put(acc, calculation.name, value)
+        case calculate_value(calculation, acc, resource) do
+          {:ok, name, value} -> Map.put(acc, name, value)
           _ -> acc
         end
       end)
     end)
   end
 
-  defp apply_calculations(records, _), do: records
+  defp apply_calculations(records, _context, _resource), do: records
 
-  @spec calculate_in_memory(Ash.Query.Calculation.t(), Ash.Resource.t()) ::
-          {:ok, term()} | {:error, term()}
-  defp calculate_in_memory(%{module: module, opts: opts}, record) when is_atom(module) do
+  # Computes one calculation's value for a record.
+  @spec calculate_value(term(), Ash.Resource.t(), module()) ::
+          {:ok, atom(), term()} | {:error, term()}
+  defp calculate_value({calculation, expression}, record, resource) do
+    case evaluate_calculation(expression, record, resource) do
+      {:ok, value} -> {:ok, Map.get(calculation, :name), value}
+      error -> error
+    end
+  end
+
+  defp calculate_value(%{module: module, opts: opts} = calculation, record, _resource)
+       when is_atom(module) do
     if function_exported?(module, :calculate, 2) do
-      result = module.calculate([record], opts)
-      {:ok, result}
+      {:ok, Map.get(calculation, :name), module.calculate([record], opts)}
     else
       {:error, :no_calculate_function}
     end
   end
 
-  defp calculate_in_memory(%{expr: expr}, record) when is_function(expr) do
-    result = expr.(record)
-    {:ok, result}
+  defp calculate_value(%{expr: expr} = calculation, record, _resource) when is_function(expr) do
+    {:ok, Map.get(calculation, :name), expr.(record)}
   end
 
-  defp calculate_in_memory(_, _), do: {:error, :unsupported_calculation}
+  defp calculate_value(_calculation, _record, _resource), do: {:error, :unsupported_calculation}
+
+  # Evaluates a calculation's expression against a record.
+  #
+  # The expression's references are resolved from the record itself, which is
+  # how Ash's own expression evaluation works.
+  @spec evaluate_calculation(term(), Ash.Resource.t(), module()) ::
+          {:ok, term()} | {:error, term()}
+  defp evaluate_calculation(expression, record, resource) do
+    Ash.Expr.eval(expression,
+      record: record,
+      resource: resource,
+      context: %{}
+    )
+  rescue
+    error -> {:error, error}
+  end
 
   # ============================================================================
   # Helper Functions
@@ -1566,55 +1923,7 @@ defmodule AshScylla.DataLayer do
 
   @spec repo(module()) :: module()
   defp repo(resource) do
-    # The repo for a resource is fixed for the lifetime of the process (it is
-    # derived from static DSL config / a module attribute), so this ETS cache is
-    # intentionally permanent — there is no invalidation path by design. An
-    # unexplained persistent ETS table here is expected, not a leak.
-    case :ets.lookup(:ash_scylla_repo_cache, resource) do
-      [{^resource, repo}] ->
-        repo
-
-      [] ->
-        repo =
-          try do
-            Module.get_attribute(resource, :repo)
-          rescue
-            ArgumentError -> nil
-          end
-
-        # Fall back to DSL-configured repo if @repo attribute is not set
-        repo =
-          case repo do
-            nil -> Dsl.repo(resource)
-            _ -> repo
-          end
-
-        case repo do
-          nil ->
-            raise """
-            No repo configured for #{inspect(resource)}.
-
-            To fix this, add a repo to your resource's scylla DSL block:
-
-                import AshScylla.DataLayer.Dsl
-
-                scylla do
-                  repo MyApp.Repo
-                  table "my_table"
-                end
-
-            Or set it as a module attribute:
-
-                @repo MyApp.Repo
-
-            The repo must use AshScylla.Repo.
-            """
-
-          repo ->
-            :ets.insert(:ash_scylla_repo_cache, {resource, repo})
-            repo
-        end
-    end
+    Resolution.repo(resource)
   end
 
   @spec changeset_to_insert_attrs(term(), module()) :: map()
@@ -1738,24 +2047,44 @@ defmodule AshScylla.DataLayer do
     end
   end
 
-  @spec do_insert(map(), module(), module()) :: {:ok, term()} | {:error, term()}
-  defp do_insert(attrs, resource, repo) do
-    opts = build_opts(resource)
+  @spec do_insert(map(), module(), module(), term()) :: {:ok, term()} | {:error, term()}
+  defp do_insert(attrs, resource, repo, tenant) do
+    opts = build_opts(resource, tenant, :create)
     ttl = Dsl.ttl(resource)
 
-    sanitized_table = qualified_table(resource)
+    sanitized_table = qualified_table(resource, nil, tenant)
     {sanitized_fields, values} = build_field_value_pairs(attrs, resource)
 
     query = insert_query(sanitized_table, sanitized_fields, ttl)
 
-    Logger.debug(fn -> "AshScylla: Executing INSERT on #{sanitized_table}" end)
+    Logger.debug(fn ->
+      "AshScylla: Executing INSERT on #{sanitized_table}: #{query} with #{inspect(values)}"
+    end)
 
     with {:ok, _} <- repo.query(query, values, opts),
          pk <- get_primary_key(%{attributes: attrs}, resource),
-         {:ok, record} <- fetch_by_primary_key(pk, resource, repo) do
+         {:ok, record} <- fetch_by_primary_key(pk, resource, repo, tenant) do
       {:ok, to_ash_record(record, resource)}
     end
     |> handle_result()
+  end
+
+  # Records the tenant of a write in the row.
+  #
+  # A resource that declares the `:attribute` multitenancy strategy isolates
+  # its rows by a column, so a write made under a tenant has to carry that
+  # tenant in the column — otherwise the row would belong to no tenant at all,
+  # and a read under any tenant would see it.
+  @spec apply_tenant(map(), Ash.Changeset.t(), module()) :: map()
+  defp apply_tenant(attrs, changeset, resource) do
+    tenant = changeset.tenant
+    attribute = multitenancy_attribute(resource)
+
+    if tenant && attribute && effective_multitenancy_strategy(resource) == :attribute do
+      Map.put(attrs, attribute, tenant)
+    else
+      attrs
+    end
   end
 
   @spec do_update(map(), term(), module(), module()) :: {:ok, term()} | {:error, term()}
@@ -1769,7 +2098,7 @@ defmodule AshScylla.DataLayer do
 
       pk = get_primary_key(changeset, resource)
 
-      case fetch_by_primary_key(pk, resource, repo) do
+      case fetch_by_primary_key(pk, resource, repo, changeset.tenant) do
         {:ok, record} -> {:ok, to_ash_record(record, resource)}
         {:error, _} = error -> handle_result(error)
       end
@@ -1779,99 +2108,277 @@ defmodule AshScylla.DataLayer do
   end
 
   defp do_update_non_empty(attrs, changeset, resource, repo) do
-    opts = build_opts(resource)
-    sanitized_table = qualified_table(resource)
+    opts = build_opts(resource, changeset.tenant, :update)
+    sanitized_table = qualified_table(resource, nil, changeset.tenant)
 
     {set_clauses, values} = build_set_clauses(attrs, resource)
 
-    {pk_where, pk_values} = build_pk_where_clause(changeset, resource)
+    {filter_where, filter_values, filter_columns} = changeset_filter_where(changeset, resource)
 
-    # Use LWT IF EXISTS for conditional update when LWT is enabled
-    lwt? = Dsl.lwt(resource)
-    lwt_suffix = if lwt?, do: " IF EXISTS", else: ""
+    # The columns the filter constrains are taken out of the primary key
+    # clause, so that a column is not constrained twice.
+    {pk_where, pk_values} = build_pk_where_clause(changeset, resource, filter_columns)
 
+    where =
+      if filter_where == "",
+        do: pk_where,
+        else: "#{pk_where} AND #{filter_where}"
+
+    # A write that carries a changeset filter is conditional: the statement
+    # has to say whether the condition held, so that a write whose condition
+    # no longer holds is rejected instead of applied. CQL's conditional form
+    # (`IF EXISTS`) does that.
+    conditional? = filter_where != ""
+
+    # A write that carries a changeset filter is conditional: it must only be
+    # applied when the condition still holds.
+    #
+    # The condition is part of the statement's WHERE clause, so the write
+    # cannot touch a row that does not match it. A plain UPDATE says nothing
+    # about whether it affected a row, so the row is checked first — a
+    # conditional write is a "check and set", and a write whose condition no
+    # longer holds has to be rejected rather than silently applied.
+    if conditional? and
+         not row_matches?(repo, resource, where, pk_values ++ filter_values) do
+      {:error,
+       StaleRecord.exception(
+         resource: resource,
+         filter: changeset.filter
+       )}
+    else
+      lwt? = Dsl.lwt(resource)
+      lwt_suffix = if lwt?, do: " IF EXISTS", else: ""
+
+      # A write applies the time-to-live the resource declares, so an update
+      # gives the row a fresh one.
+      ttl = Dsl.ttl(resource)
+
+      query =
+        IO.iodata_to_binary([
+          "UPDATE ",
+          sanitized_table,
+          if(ttl, do: [" USING TTL ", to_string(ttl)], else: []),
+          " SET ",
+          Enum.join(set_clauses, ", "),
+          " WHERE ",
+          where,
+          lwt_suffix
+        ])
+
+      Logger.debug(fn -> "AshScylla: Executing UPDATE on #{sanitized_table}" end)
+
+      case repo.query(query, values ++ pk_values ++ filter_values, opts) do
+        {:ok, %Xandra.Page{content: [[false]]}} ->
+          # LWT: record didn't exist, or no longer matched the filter
+          {:error,
+           StaleRecord.exception(
+             resource: resource,
+             filter: changeset.filter
+           )}
+
+        {:ok, _} ->
+          case fetch_by_pk(changeset, resource, repo) do
+            {:ok, record} -> {:ok, to_ash_record(record, resource)}
+            {:error, _} = error -> handle_result(error)
+          end
+
+        {:error, error} ->
+          handle_result({:error, error})
+      end
+    end
+  end
+
+  # Whether a row matches the given WHERE clause.
+  #
+  # Used to check a conditional write's condition before it is applied: CQL
+  # says nothing about whether an UPDATE or a DELETE affected a row, so the
+  # row has to be looked up.
+  @spec row_matches?(module(), module(), String.t(), list()) :: boolean()
+  defp row_matches?(repo, resource, where, params) do
+    # CQL has no `SELECT <literal>` form — a select list is either `*` or a
+    # list of columns — so the row's presence is probed with `SELECT *` and
+    # the `LIMIT 1` short-circuits the rest of the partition.
     query =
       IO.iodata_to_binary([
-        "UPDATE ",
-        sanitized_table,
-        " SET ",
-        Enum.join(set_clauses, ", "),
+        "SELECT * FROM ",
+        qualified_table(resource),
         " WHERE ",
-        pk_where,
-        lwt_suffix
+        where,
+        " LIMIT 1"
       ])
 
-    Logger.debug(fn -> "AshScylla: Executing UPDATE on #{sanitized_table}" end)
-
-    case repo.query(query, values ++ pk_values, opts) do
-      {:ok, %Xandra.Page{content: [[false]]}} ->
-        # LWT: record didn't exist (stale record)
-        {:error,
-         StaleRecord.exception(
-           resource: resource,
-           filter: changeset.filter
-         )}
-
-      {:ok, _} ->
-        case fetch_by_pk(changeset, resource, repo) do
-          {:ok, record} -> {:ok, to_ash_record(record, resource)}
-          {:error, _} = error -> handle_result(error)
-        end
-
-      {:error, error} ->
-        handle_result({:error, error})
+    case repo.query(query, params, build_opts(resource)) do
+      {:ok, %Xandra.Page{content: content}} -> content != []
+      _ -> false
     end
   end
 
   @spec do_delete(term(), module(), module()) :: :ok | {:error, term()}
   defp do_delete(changeset, resource, repo) do
-    opts = build_opts(resource)
-    sanitized_table = qualified_table(resource)
+    opts = build_opts(resource, changeset.tenant, :destroy)
+    sanitized_table = qualified_table(resource, nil, changeset.tenant)
 
-    {pk_where, pk_values} = build_pk_where_clause(changeset, resource)
-
-    filters = changeset.filter || []
+    filters = changeset.filter |> List.wrap()
+    {filter_where, filter_values, filter_columns} = changeset_filter_where(changeset, resource)
     needs_allow_filtering = needs_allow_filtering?(resource, filters)
 
-    query =
-      IO.iodata_to_binary([
-        "DELETE FROM ",
-        sanitized_table,
-        " WHERE ",
-        pk_where,
-        if(needs_allow_filtering, do: " ALLOW FILTERING", else: "")
-      ])
+    {pk_where, pk_values} = build_pk_where_clause(changeset, resource, filter_columns)
 
-    Logger.debug(fn -> "AshScylla: Executing DELETE on #{sanitized_table}" end)
+    where =
+      if filter_where == "",
+        do: pk_where,
+        else: "#{pk_where} AND #{filter_where}"
 
-    # Use LWT IF EXISTS for conditional delete when LWT is enabled
-    lwt? = Dsl.lwt(resource)
-    query = if lwt?, do: query <> " IF EXISTS", else: query
+    conditional? = filter_where != ""
 
-    case repo.query(query, pk_values, opts) do
-      {:ok, %Xandra.Page{content: [[true]]}} ->
-        # LWT: record existed and was deleted
-        :ok
+    # A conditional delete is a "check and delete": the row is only removed
+    # when the condition still holds. CQL says nothing about whether a DELETE
+    # affected a row, so the row is checked first.
+    if conditional? and
+         not row_matches?(repo, resource, where, pk_values ++ filter_values) do
+      {:error,
+       StaleRecord.exception(
+         resource: resource,
+         filter: changeset.filter
+       )}
+    else
+      lwt? = Dsl.lwt(resource)
+      lwt_suffix = if lwt?, do: " IF EXISTS", else: ""
 
-      {:ok, %Xandra.Page{content: [[false]]}} ->
-        # LWT: record didn't exist (stale record)
-        {:error,
-         StaleRecord.exception(
-           resource: resource,
-           filter: changeset.filter
-         )}
+      query =
+        IO.iodata_to_binary([
+          "DELETE FROM ",
+          sanitized_table,
+          " WHERE ",
+          where,
+          if(needs_allow_filtering, do: " ALLOW FILTERING", else: ""),
+          lwt_suffix
+        ])
 
-      {:ok, _} ->
-        :ok
+      Logger.debug(fn -> "AshScylla: Executing DELETE on #{sanitized_table}" end)
 
-      {:error, error} ->
-        handle_result({:error, error})
+      case repo.query(query, pk_values ++ filter_values, opts) do
+        {:ok, %Xandra.Page{content: [[true]]}} ->
+          # LWT: record existed and was deleted
+          :ok
+
+        {:ok, %Xandra.Page{content: [[false]]}} ->
+          # LWT: record didn't exist, or no longer matched the filter
+          {:error,
+           StaleRecord.exception(
+             resource: resource,
+             filter: changeset.filter
+           )}
+
+        {:ok, _} ->
+          :ok
+
+        {:error, error} ->
+          handle_result({:error, error})
+      end
     end
   end
 
-  @spec fetch_by_primary_key(map(), module(), module()) :: {:ok, term()} | {:error, term()}
-  defp fetch_by_primary_key(pk, resource, repo) do
-    sanitized_table = qualified_table(resource)
+  # Renders the changeset filter into a WHERE clause.
+  #
+  # A changeset filter is the condition a write is conditional on — the
+  # `optimistic_lock` change, or a filter-based policy. It has to be part of
+  # the statement: without it the write is applied to the row whether or not
+  # the condition still holds, which is exactly what an optimistic lock is
+  # supposed to prevent.
+  #
+  # CQL constrains what a write can be conditional on: the WHERE clause of an
+  # UPDATE or a DELETE may only name the primary key columns. A condition on
+  # any other column cannot be expressed at all, so it is rejected here rather
+  # than silently ignored.
+  #
+  # The columns the filter names are taken out of the primary key clause, so
+  # that a column is not constrained twice.
+  @spec changeset_filter_where(term(), module()) :: {String.t(), list(), [atom()]}
+  defp changeset_filter_where(changeset, resource) do
+    case Map.get(changeset, :filter) do
+      nil ->
+        {"", [], []}
+
+      [] ->
+        {"", [], []}
+
+      filter ->
+        # A changeset's filter is a single expression, but a list of them is
+        # accepted too.
+        filters = List.wrap(filter)
+
+        FilterValidator.validate_write_filter(resource, filters)
+
+        uuid_fields = uuid_attribute_names(resource)
+        cql_types = attr_cql_type_map(resource)
+
+        {clauses, params, columns} =
+          Enum.reduce(filters, {[], [], []}, fn filter, {clauses, params, columns} ->
+            {column, value} = equality_condition!(filter, resource)
+
+            {clause, param} =
+              build_set_or_where_clause(column, value, uuid_fields, cql_types, resource)
+
+            {clauses ++ [clause], params ++ [param], columns ++ [column]}
+          end)
+
+        {Enum.join(clauses, " AND "), params, Enum.uniq(columns)}
+    end
+  end
+
+  # Extracts the column and the value of an equality condition.
+  #
+  # CQL's conditional form tests a column for equality, so anything else
+  # cannot be expressed.
+  @spec equality_condition!(term(), module()) :: {atom(), term()}
+  defp equality_condition!(%{left: left, right: right} = filter, resource) do
+    unless match?(%{operator: :eq}, filter) or match?(%{op: :eq}, filter) do
+      raise AshScylla.Error,
+        message:
+          "A write can only be conditional on an equality condition, but the changeset " <>
+            "filter uses #{inspect(Map.get(filter, :operator) || Map.get(filter, :op))}."
+    end
+
+    {condition_column(left), condition_value(right, resource)}
+  end
+
+  defp equality_condition!(filter, _resource) do
+    raise AshScylla.Error,
+      message:
+        "A write's changeset filter has to be an equality condition, but it is " <>
+          "#{inspect(filter)}."
+  end
+
+  # The column a condition applies to.
+  @spec condition_column(term()) :: atom()
+  defp condition_column(%Ash.Query.Ref{attribute: %{name: name}}), do: name
+  defp condition_column(%Ash.Query.Ref{attribute: name}) when is_atom(name), do: name
+  defp condition_column(%{name: name}) when is_atom(name), do: name
+  defp condition_column(%{left: %{name: name}}) when is_atom(name), do: name
+
+  defp condition_column(other) do
+    raise AshScylla.Error,
+      message: "A write's changeset filter has to name a column, but it is #{inspect(other)}."
+  end
+
+  # The value a condition compares against.
+  @spec condition_value(term(), module()) :: term()
+  defp condition_value(%{value: value}, _resource), do: value
+
+  defp condition_value(value, _resource) when is_binary(value) or is_number(value), do: value
+
+  defp condition_value(other, _resource) do
+    raise AshScylla.Error,
+      message:
+        "A write's changeset filter has to compare against a literal value, but it is " <>
+          "#{inspect(other)}."
+  end
+
+  @spec fetch_by_primary_key(map(), module(), module(), term()) ::
+          {:ok, term()} | {:error, term()}
+  defp fetch_by_primary_key(pk, resource, repo, tenant) do
+    sanitized_table = qualified_table(resource, nil, tenant)
     {pk_where, pk_values} = build_where_from_map(pk, resource)
 
     query =
@@ -1887,7 +2394,7 @@ defmodule AshScylla.DataLayer do
       "AshScylla: Executing SELECT: #{query} with params #{inspect(pk_values)}"
     end)
 
-    case repo.query(query, pk_values) do
+    case repo.query(query, pk_values, build_opts(resource, tenant)) do
       {:ok, %Xandra.Page{content: [row | _], columns: columns}} when columns != nil ->
         {:ok, {row, columns}}
 
@@ -1924,8 +2431,12 @@ defmodule AshScylla.DataLayer do
   end
 
   defp fetch_by_pk(changeset, resource, repo) do
-    pk = get_primary_key(changeset, resource)
-    fetch_by_primary_key(pk, resource, repo)
+    # The primary key is taken from the changeset's attributes *and* from the
+    # record it was built from: an update's changeset only carries the
+    # attributes that changed, so the primary key is usually in the record
+    # rather than in the changeset.
+    pk = get_primary_key_from_changeset(changeset, resource)
+    fetch_by_primary_key(pk, resource, repo, changeset.tenant)
   end
 
   @spec get_primary_key(term(), module()) :: map()
@@ -2075,6 +2586,11 @@ defmodule AshScylla.DataLayer do
   @doc false
   def to_ash_record_public(record, resource), do: to_ash_record(record, resource, nil)
 
+  @doc false
+  def build_query_opts_public(resource, data_layer_query) do
+    build_query_opts(resource, data_layer_query)
+  end
+
   # Public test helper that exercises the in-memory sort fallback.
   @doc false
   def maybe_apply_in_memory_sort_public(records, sorts, dropped?) do
@@ -2083,26 +2599,114 @@ defmodule AshScylla.DataLayer do
 
   # Build repo query options from resource configuration (consistency only).
   # Keyspace is handled at connection level; TTL is inline in CQL.
-  @spec build_opts(module()) :: keyword()
-  defp build_opts(resource) do
-    keyspace = resource_keyspace(resource)
+  @spec build_opts(module(), term()) :: keyword()
+  defp build_opts(resource, tenant \\ nil, action_type \\ nil) do
+    keyspace = resource_keyspace(resource, tenant)
 
     []
-    |> maybe_put(:consistency, Dsl.consistency(resource))
+    |> maybe_put(:consistency, consistency_for(resource, action_type))
     |> maybe_put(:keyspace, sanitize_keyspace(keyspace))
     |> maybe_put(:timeout, @default_query_timeout)
+    |> merge_repo_settings(repo_for(resource))
   end
 
-  # Build query options for read operations (consistency only).
-  # Keyspace is handled at connection level.
-  @spec build_query_opts(module(), String.t() | nil) :: keyword()
-  defp build_query_opts(resource, _tenant) do
-    keyspace = resource_keyspace(resource)
+  # The consistency level a statement uses.
+  #
+  # A resource may declare a consistency level per action; the statement an
+  # action issues uses the level declared for that action, and the resource's
+  # own consistency level otherwise.
+  @spec consistency_for(module(), atom() | nil) :: atom() | nil
+  defp consistency_for(resource, action_type) do
+    per_action = Dsl.per_action_consistency(resource) || %{}
 
-    []
-    |> maybe_put(:consistency, Dsl.consistency(resource))
+    case action_type && Map.get(per_action, action_type) do
+      nil -> Dsl.consistency(resource)
+      level -> level
+    end
+  end
+
+  # Build query options for read operations.
+  #
+  # The options are produced by `AshScylla.DataLayer.QueryOptimizer`, which
+  # sizes the page according to the query (a point lookup wants a small page,
+  # a full scan a large one) and applies the speculative-retry and serial
+  # consistency settings the repository configures.
+  #
+  # Keyspace is handled at connection level.
+  @spec build_query_opts(module(), t()) :: keyword()
+  defp build_query_opts(resource, data_layer_query) do
+    keyspace = resource_keyspace(resource, data_layer_query.tenant)
+    repo = repo_for(resource)
+
+    optimizer_opts =
+      [
+        consistency: consistency_for(resource, action_type(data_layer_query.context)),
+        timeout: @default_query_timeout,
+        page_size: QueryOptimizer.optimal_page_size(data_layer_query)
+      ]
+      |> merge_repo_settings(repo)
+
+    # A repository may configure the page size itself, which replaces the size
+    # the optimizer would pick for the query.
+    optimizer_opts =
+      case repo_config(repo)[:page_size] do
+        nil -> optimizer_opts
+        page_size -> Keyword.put(optimizer_opts, :page_size, page_size)
+      end
+
+    QueryOptimizer.optimize(data_layer_query, optimizer_opts)
     |> maybe_put(:keyspace, sanitize_keyspace(keyspace))
-    |> maybe_put(:timeout, @default_query_timeout)
+  end
+
+  # Merges the execution settings a repository may configure into the
+  # optimizer's options.
+  #
+  #   config :my_app, MyApp.Repo,
+  #     nodes: [...],
+  #     keyspace: "my_app",
+  #     speculative_retry: :"99percentile",
+  #     speculative_retry_delay_ms: 500,
+  #     serial_consistency: :serial,
+  #     timeout: 10_000
+  #
+  # A `:timeout` configured on the repository replaces the timeout the data
+  # layer would otherwise use.
+  defp merge_repo_settings(opts, repo) do
+    config = repo_config(repo)
+
+    opts
+    |> maybe_put(:speculative_retry, config[:speculative_retry])
+    |> maybe_put(:speculative_retry_delay_ms, config[:speculative_retry_delay_ms])
+    |> maybe_put(:serial_consistency, config[:serial_consistency])
+    |> maybe_put(:timeout, config[:timeout])
+  end
+
+  # The type of the action a query belongs to — `:read`, `:create`,
+  # `:update` or `:destroy`.
+  @spec action_type(map() | nil) :: atom() | nil
+  defp action_type(context) when is_map(context) do
+    case Map.get(context, :action) do
+      %{type: type} -> type
+      _other -> nil
+    end
+  end
+
+  defp action_type(_context), do: nil
+
+  defp repo_config(repo) do
+    if function_exported?(repo, :config, 0) do
+      repo.config() || []
+    else
+      []
+    end
+  rescue
+    _ -> []
+  end
+
+  defp repo_for(resource) do
+    repo(resource)
+  rescue
+    _ -> nil
   end
 
   @spec sanitize_keyspace(String.t() | nil) :: String.t() | nil
@@ -2113,26 +2717,28 @@ defmodule AshScylla.DataLayer do
   # DSL setting wins, otherwise the keyspace configured on the resource's repo
   # (e.g. `config :my_app, MyApp.Repo, keyspace: ...`) is used. This mirrors the
   # resolution in `AshScylla.resource_keyspace/2`.
-  @spec resource_keyspace(module()) :: String.t() | nil
-  defp resource_keyspace(resource) do
-    case Dsl.keyspace(resource) do
-      nil -> repo_keyspace(resource)
+  #
+  # A resource that declares that its tenants are separated by keyspace issues
+  # its statements against the keyspace that belongs to the request's tenant.
+  @spec resource_keyspace(module(), term()) :: String.t() | nil
+  defp resource_keyspace(resource, tenant) do
+    case tenant_keyspace(resource, tenant) do
+      nil -> Resolution.keyspace(resource)
       keyspace -> keyspace
     end
   end
 
-  @spec repo_keyspace(module()) :: String.t() | nil
-  defp repo_keyspace(resource) do
-    case repo(resource) do
-      repo when is_atom(repo) ->
-        if function_exported?(repo, :keyspace, 0), do: repo.keyspace()
-
-      _ ->
-        nil
+  # The keyspace that belongs to a tenant, when the resource declares that its
+  # tenants are separated by keyspace.
+  @spec tenant_keyspace(module(), term()) :: String.t() | nil
+  defp tenant_keyspace(resource, tenant) do
+    with true <- not is_nil(tenant),
+         %{strategy: :keyspace} = multitenancy <- Dsl.multitenancy(resource) do
+      prefix = Map.get(multitenancy, :keyspace_prefix) || ""
+      sanitize_keyspace("#{prefix}#{tenant}")
+    else
+      _other -> nil
     end
-  rescue
-    # No repo configured for this resource (e.g. non-AshScylla test doubles).
-    _ -> nil
   end
 
   @doc """
@@ -2146,60 +2752,48 @@ defmodule AshScylla.DataLayer do
   """
   @spec qualified_table(module()) :: String.t()
   def qualified_table(resource) do
-    # Use the same quoting rule as `source/1` (QueryBuilder.cql_identifier/1):
-    # quote only CQL reserved words, leaving ordinary identifiers bare. This
-    # keeps `qualified_table/1` consistent with the table name used in reads
-    # while still producing valid CQL for reserved-word table names such as
-    # "order".
-    table = QueryBuilder.cql_identifier(raw_table_name(resource))
-
-    case resource_keyspace(resource) do
-      nil -> table
-      ks -> "#{sanitize_keyspace(ks)}.#{table}"
-    end
+    qualified_table(resource, nil)
   end
 
-  # Returns the unquoted, validated table name for a resource. Unlike `source/1`,
-  # this does NOT run the name through `QueryBuilder.cql_identifier/1`, so it
-  # never returns a double-quoted CQL display form. This is what `qualified_table/1`
-  # needs so that reserved-word table names (e.g. "order") are sanitized correctly
-  # rather than being re-validated against an already-quoted string.
-  @doc false
-  @spec raw_table_name(module()) :: String.t()
-  defp raw_table_name(resource) do
-    case Dsl.table(resource) do
-      nil ->
-        segments = Module.split(resource)
+  @doc """
+  Returns the qualified table name (with keyspace prefix if configured) of a
+  resource, derived in the context of a domain.
 
-        name =
-          if Info.domain(resource) do
-            segments
-            |> Enum.take(-2)
-            |> Enum.map_join("_", &Macro.underscore/1)
-          else
-            segments
-            |> List.last()
-            |> Macro.underscore()
-          end
+  The domain is what the table name is derived from when the resource
+  declares none, so two resources with the same name in different domains
+  resolve to different tables.
 
-        # Fall back to a direct @table module attribute (used by some resources
-        # that set the table without the `scylla` DSL block).
-        table_attr =
-          try do
-            Module.get_attribute(resource, :table)
-          rescue
-            ArgumentError -> nil
-          end
+  ## Examples
 
-        case table_attr do
-          nil -> name
-          "" -> name
-          table -> to_string(table)
-        end
-        |> Identifier.sanitize!()
+      iex> AshScylla.DataLayer.qualified_table(MyResource)
+      "test_ks.my_table"
 
-      dsl_table ->
-        dsl_table |> to_string() |> Identifier.sanitize!()
+  """
+  @spec qualified_table(module(), module() | nil) :: String.t()
+  def qualified_table(resource, domain) do
+    qualified_table(resource, domain, nil)
+  end
+
+  @doc """
+  Returns the qualified table name of a resource, for a request made under a
+  tenant.
+
+  A resource that declares that its tenants are separated by keyspace issues
+  its statements against the keyspace that belongs to the request's tenant.
+  """
+  @spec qualified_table(module(), module() | nil, term()) :: String.t()
+  def qualified_table(resource, domain, tenant) do
+    # Use the same quoting rule as `source/1` (QueryBuilder.cql_identifier/1):
+    # quote only CQL reserved words, leaving ordinary identifiers bare. This
+    # keeps `qualified_table/3` consistent with the table name used in reads
+    # while still producing valid CQL for reserved-word table names such as
+    # "order".
+    domain = domain || Info.domain(resource)
+    table = Resolution.table_name(resource, domain)
+
+    case resource_keyspace(resource, tenant) do
+      nil -> table
+      ks -> "#{sanitize_keyspace(ks)}.#{table}"
     end
   end
 
@@ -2338,9 +2932,13 @@ defmodule AshScylla.DataLayer do
     |> Enum.unzip()
   end
 
-  @spec build_pk_where_clause(term(), module()) :: {String.t(), [term()]}
-  defp build_pk_where_clause(changeset, resource) do
-    pk = get_primary_key_from_changeset(changeset, resource)
+  @spec build_pk_where_clause(term(), module(), [atom()]) :: {String.t(), [term()]}
+  defp build_pk_where_clause(changeset, resource, exclude_columns \\ []) do
+    pk =
+      changeset
+      |> get_primary_key_from_changeset(resource)
+      |> Map.reject(fn {key, _value} -> key in exclude_columns end)
+
     build_where_from_map(pk, resource)
   end
 
@@ -2491,9 +3089,9 @@ defmodule AshScylla.DataLayer do
   # for Ash type modules, then falling back to the raw attr.type.
   defp resolve_attr_cql_type(attr) do
     if is_atom(attr.type) and function_exported?(attr.type, :storage_type, 1) do
-      ash_type_to_cql(attr.type.storage_type([]))
+      Types.ash_type_to_cql(attr.type.storage_type([]))
     else
-      ash_type_to_cql(attr.type)
+      Types.ash_type_to_cql(attr.type)
     end
   end
 
@@ -2505,96 +3103,12 @@ defmodule AshScylla.DataLayer do
   # Xandra's TypeParser.parse/1 parses these strings into the internal
   # representation used by encode_value/2 (e.g., "list<text>" → {:list, [:text]}).
   #
-  # Simple types:
-  #   :uuid → "uuid"
-  #   :string → "text"
-  #   :integer → "bigint"
-  #   :float → "double"
-  #   :boolean → "boolean"
-  #   :utc_datetime → "timestamp"
-  #   :date → "date"
-  #   :time → "time"
-  #   :decimal → "decimal"
-  #   :binary → "blob"
-  #
-  # Collection types:
-  #   {:array, :string} → "list<text>"
-  #   {:array, :uuid} → "list<uuid>"
-  #   {:set, :string} → "set<text>"
-  #   {:map, :string, :string} → "map<text, text>"
-  #   :list → "list<text>"
-  #   :map → "map<text, text>"
-  #
-  # Module types (Ash.Type.*):
-  #   Ash.Type.UUID → "uuid"
-  #   Ash.Type.String → "text"
-  #   etc.
+  # The mapping itself lives in `AshScylla.DataLayer.Types`, which is the
+  # single source of truth for it — the same mapping is used to generate DDL
+  # and to type the values bound to a statement.
   @spec ash_type_to_cql(atom() | tuple()) :: String.t()
-  def ash_type_to_cql(type)
-
-  # Module-based Ash types
-  def ash_type_to_cql(Ash.Type.UUID), do: "uuid"
-  def ash_type_to_cql(Ash.Type.Integer), do: "bigint"
-  def ash_type_to_cql(Ash.Type.Float), do: "double"
-  def ash_type_to_cql(Ash.Type.Boolean), do: "boolean"
-  def ash_type_to_cql(Ash.Type.String), do: "text"
-  def ash_type_to_cql(Ash.Type.DateTime), do: "timestamp"
-  def ash_type_to_cql(Ash.Type.Date), do: "date"
-  def ash_type_to_cql(Ash.Type.Time), do: "time"
-  def ash_type_to_cql(Ash.Type.Decimal), do: "decimal"
-  def ash_type_to_cql(Ash.Type.Atom), do: "text"
-  def ash_type_to_cql(Ash.Type.CiString), do: "text"
-  def ash_type_to_cql(Ash.Type.Binary), do: "blob"
-  def ash_type_to_cql(Ash.Type.Duration), do: "duration"
-
-  # Atom-based types
-  def ash_type_to_cql(:uuid), do: "uuid"
-  def ash_type_to_cql(:uuid_v7), do: "uuid"
-  def ash_type_to_cql(:integer), do: "bigint"
-  def ash_type_to_cql(:float), do: "double"
-  def ash_type_to_cql(:double), do: "double"
-  def ash_type_to_cql(:boolean), do: "boolean"
-  def ash_type_to_cql(:string), do: "text"
-  def ash_type_to_cql(:text), do: "text"
-  def ash_type_to_cql(:utc_datetime), do: "timestamp"
-  def ash_type_to_cql(:utc_datetime_usec), do: "timestamp"
-  def ash_type_to_cql(:naive_datetime), do: "timestamp"
-  def ash_type_to_cql(:naive_datetime_usec), do: "timestamp"
-  def ash_type_to_cql(:timestamp), do: "timestamp"
-  def ash_type_to_cql(:date), do: "date"
-  def ash_type_to_cql(:time), do: "time"
-  def ash_type_to_cql(:time_usec), do: "time"
-  def ash_type_to_cql(:decimal), do: "decimal"
-  def ash_type_to_cql(:binary), do: "blob"
-  def ash_type_to_cql(:duration), do: "duration"
-  def ash_type_to_cql(:ci_string), do: "text"
-  def ash_type_to_cql(:atom), do: "text"
-
-  # Collection types — default element types to "text"
-  def ash_type_to_cql(:list), do: "list<text>"
-  def ash_type_to_cql(:map), do: "map<text, text>"
-  def ash_type_to_cql(:set), do: "set<text>"
-
-  # Parameterized collection types
-  def ash_type_to_cql({:array, element_type}) do
-    "list<#{ash_type_to_cql(element_type)}>"
-  end
-
-  def ash_type_to_cql({:set, element_type}) do
-    "set<#{ash_type_to_cql(element_type)}>"
-  end
-
-  def ash_type_to_cql({:map, key_type, value_type}) do
-    "map<#{ash_type_to_cql(key_type)}, #{ash_type_to_cql(value_type)}>"
-  end
-
-  def ash_type_to_cql({:tuple, element_types}) when is_list(element_types) do
-    inner = Enum.map_join(element_types, ", ", &ash_type_to_cql/1)
-    "tuple<#{inner}>"
-  end
-
-  # Fallback for unknown types — default to "text"
-  def ash_type_to_cql(_), do: "text"
+  @deprecated "Use AshScylla.DataLayer.Types.ash_type_to_cql/1 instead"
+  def ash_type_to_cql(type), do: Types.ash_type_to_cql(type)
 
   # ---------------------------------------------------------------------------
   # Value Type Wrapping

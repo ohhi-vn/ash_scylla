@@ -1,13 +1,14 @@
-defmodule AshScylla.BulkCreateChunkingIntegrationTest do
+defmodule AshScylla.BulkCreateChunkingTest do
   @moduledoc """
-  Integration tests for bulk_create chunking behavior.
+  Unit tests for bulk_create chunking behavior.
 
   ScyllaDB has batch size limits (warns at ~128KB, fails at ~256KB).
   These tests verify that AshScylla chunks large bulk_creates automatically.
+
+  These tests are hermetic — they exercise `Batch.chunk_batch/2` directly and
+  never touch a database.
   """
   use ExUnit.Case, async: false
-
-  @moduletag :integration
 
   alias AshScylla.DataLayer.Batch
 

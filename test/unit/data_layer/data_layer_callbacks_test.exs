@@ -335,30 +335,48 @@ defmodule AshScylla.DataLayer.TransformQueryTest do
   # calculate/3
   # ---------------------------------------------------------------------------
 
+  defmodule CalculationModule do
+    @moduledoc false
+    def calculate(_records, _opts), do: []
+  end
+
   describe "calculate/3" do
-    test "stores calculation in query context" do
-      query = base_query()
-      calculation = %{name: :full_name, module: SomeModule, opts: []}
-      {:ok, updated} = DataLayer.calculate(query, calculation, nil)
-      assert updated.context.calculations == [calculation]
+    test "evaluates the expressions and returns their values" do
+      {:ok, results} = DataLayer.calculate(AshScylla.TestResource, [1], %{})
+      assert results == [1]
     end
 
-    test "prepends multiple calculations" do
-      query = base_query()
-      c1 = %{name: :calc_a, expr: fn r -> r end}
-      c2 = %{name: :calc_b, expr: fn r -> r end}
-
-      {:ok, q1} = DataLayer.calculate(query, c1, nil)
-      {:ok, q2} = DataLayer.calculate(q1, c2, nil)
-
-      assert q2.context.calculations == [c2, c1]
+    test "evaluates several expressions" do
+      {:ok, results} = DataLayer.calculate(AshScylla.TestResource, [1, 2], %{})
+      assert results == [1, 2]
     end
 
-    test "returns {:ok, updated_query} tuple" do
-      query = base_query()
-      calculation = %{name: :test, expr: fn r -> r end}
-      result = DataLayer.calculate(query, calculation, nil)
-      assert match?({:ok, %AshScylla.Query{}}, result)
+    test "returns an error for an expression that cannot be evaluated" do
+      # A reference to an attribute the resource does not have.
+      expression = %Ash.Query.Ref{attribute: :nonexistent}
+
+      assert {:error, _reason} = DataLayer.calculate(AshScylla.TestResource, [expression], %{})
+    end
+  end
+
+  describe "add_calculation/4 and add_calculations/3" do
+    test "store the calculation in the query context" do
+      calculation = %Ash.Query.Calculation{name: :full_name, module: CalculationModule, opts: []}
+
+      {:ok, updated} =
+        DataLayer.add_calculation(base_query(), calculation, 1, AshScylla.TestResource)
+
+      assert [{^calculation, _expression}] = updated.context.calculations
+    end
+
+    test "accumulate several calculations" do
+      c1 = %Ash.Query.Calculation{name: :calc_a, module: CalculationModule, opts: []}
+      c2 = %Ash.Query.Calculation{name: :calc_b, module: CalculationModule, opts: []}
+
+      {:ok, q1} = DataLayer.add_calculations(base_query(), [{c1, 1}], AshScylla.TestResource)
+      {:ok, q2} = DataLayer.add_calculations(q1, [{c2, 2}], AshScylla.TestResource)
+
+      assert Enum.map(q2.context.calculations, &elem(&1, 0)) == [c1, c2]
     end
   end
 

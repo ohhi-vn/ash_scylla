@@ -73,6 +73,7 @@ defmodule AshScylla.DataLayer.QueryBuilder do
         select: select,
         distinct: distinct,
         keyset: keyset,
+        keyset_clause: keyset_clause,
         aggregates: aggregates,
         group_by: group_by
       }) do
@@ -80,7 +81,7 @@ defmodule AshScylla.DataLayer.QueryBuilder do
 
     # Build SELECT clause (handles select, distinct, and aggregates)
     {select_clause, agg_params} =
-      build_select_clause(table, select, distinct, aggregates)
+      build_select_clause(table, select, distinct, aggregates, group_by)
 
     base_query = "SELECT #{select_clause} FROM #{table}"
 
@@ -97,7 +98,15 @@ defmodule AshScylla.DataLayer.QueryBuilder do
 
         # Detect secondary index scan — ScyllaDB does NOT support ORDER BY
         # when querying via a secondary index. Strip the order clause and warn.
-        {order_clause, order_params} = build_order_clause(resource, sorts, filters, table)
+        {order_clause, order_params} =
+          build_order_clause(resource, sorts, filters, table, keyset, keyset_clause)
+
+        # The keyset clause constrains the same rows as the filters, so it is
+        # part of the WHERE clause — a second `WHERE` would not be valid CQL.
+        {keyset_clause_text, keyset_params} =
+          build_keyset_clause(keyset_clause, uuid_fields, cql_types)
+
+        where_clause = join_clauses(where_clause, keyset_clause_text)
 
         query_acc =
           [base_query]
@@ -105,14 +114,11 @@ defmodule AshScylla.DataLayer.QueryBuilder do
           |> append_clause(" GROUP BY ", group_clause)
           |> append_clause(" ORDER BY ", order_clause)
 
-        params = params ++ agg_params ++ group_params ++ order_params
+        params = params ++ agg_params ++ group_params ++ order_params ++ keyset_params
 
         # Add LIMIT — tag as {"int", limit} to match ScyllaDB's INT type
         # (avoids marshaling error: Int32Type expects 4 bytes, bigint is 8)
         {query_acc, params} = add_limit(query_acc, params, limit)
-
-        # Add keyset pagination (token-based)
-        {query_acc, params} = add_keyset(query_acc, params, keyset)
 
         # Append ALLOW FILTERING when doing a secondary index scan.
         # ScyllaDB requires ALLOW FILTERING for queries on secondary indexes.
@@ -124,6 +130,12 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     end
   end
 
+  # Joins two WHERE fragments with `AND`, skipping the empty one.
+  @spec join_clauses(String.t(), String.t()) :: String.t()
+  defp join_clauses("", clause), do: clause
+  defp join_clauses(clause, ""), do: clause
+  defp join_clauses(clause, other), do: clause <> " AND " <> other
+
   defp append_clause(query_acc, _suffix, ""), do: query_acc
   defp append_clause(query_acc, suffix, clause), do: [query_acc, suffix, clause]
 
@@ -134,30 +146,59 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     {[query_acc, " LIMIT ?"], params ++ [{"int", limit}]}
   end
 
-  defp add_keyset(query_acc, params, nil), do: {query_acc, params}
-
-  defp add_keyset(query_acc, params, keyset) do
-    {keyset_clause, keyset_params} = build_keyset_clause(keyset)
-    {[query_acc, " ", keyset_clause], params ++ keyset_params}
-  end
-
   # Detect secondary index scan — ScyllaDB does NOT support ORDER BY when
   # querying via a secondary index. Strip the order clause and warn.
-  defp build_order_clause(resource, sorts, filters, table) do
-    index_scan? =
+  #
+  # A keyset-paginated read is ordered by its clustering column, and by
+  # nothing else: ScyllaDB only allows `ORDER BY` on the clustering columns
+  # of a partition, and the partition key of a keyset read is restricted by
+  # the cursor (or by the query's filters).
+  defp build_order_clause(resource, sorts, filters, table, keyset, keyset_clause) do
+    cond do
+      not is_nil(keyset) ->
+        build_keyset_order_clause(resource, keyset, keyset_clause)
+
       resource != nil and sorts != [] and sorts != nil and
-        secondary_index_scan?(resource, filters)
+          secondary_index_scan?(resource, filters) ->
+        Logger.warning(
+          "AshScylla: ScyllaDB does not support ORDER BY with secondary index scans; " <>
+            "dropping ORDER BY for query on #{table}"
+        )
 
-    if index_scan? do
-      Logger.warning(
-        "AshScylla: ScyllaDB does not support ORDER BY with secondary index scans; " <>
-          "dropping ORDER BY for query on #{table}"
-      )
+        {"", []}
 
-      {"", []}
-    else
-      build_order_by(sorts)
+      true ->
+        build_order_by(sorts)
     end
+  end
+
+  # The ORDER BY of a keyset-paginated read.
+  #
+  # The rows are ordered by the clustering column of the resource's primary
+  # key. A read that goes *before* a cursor is ordered downwards, so that the
+  # rows closest to the cursor come first — Ash reverses the page it gets
+  # back, which puts them in ascending order again.
+  @spec build_keyset_order_clause(module(), map(), map() | nil) :: {String.t(), list()}
+  defp build_keyset_order_clause(resource, request, keyset_clause) do
+    clustering =
+      case keyset_clause do
+        %{columns: [_, clustering]} -> clustering
+        _ -> keyset_clustering_column(resource)
+      end
+
+    direction = if request.direction == :before, do: "desc", else: "asc"
+
+    case clustering do
+      nil ->
+        {"", []}
+
+      clustering ->
+        {"#{cql_identifier(clustering)} #{direction}", []}
+    end
+  end
+
+  defp keyset_clustering_column(resource) do
+    DataLayer.Keyset.clustering_column(resource)
   end
 
   # ScyllaDB requires ALLOW FILTERING for queries on secondary indexes.
@@ -179,51 +220,90 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   # SELECT clause builders
   # ============================================================================
 
-  @spec build_select_clause(String.t(), list() | nil, list() | nil, list() | nil) ::
+  @spec build_select_clause(String.t(), list() | nil, list() | nil, list() | nil, list() | nil) ::
           {String.t(), list()}
-  defp build_select_clause(_table, nil, nil, nil) do
-    {"*", []}
-  end
-
-  defp build_select_clause(_table, [], nil, nil) do
-    {"*", []}
-  end
-
-  defp build_select_clause(_table, nil, nil, aggregates)
+  defp build_select_clause(
+         _table,
+         nil,
+         %{column: column, distinct?: true},
+         aggregates,
+         _group_by
+       )
        when aggregates == nil or aggregates == [] do
-    {"*", []}
-  end
-
-  defp build_select_clause(_table, columns, nil, aggregates)
-       when is_list(columns) and (aggregates == nil or aggregates == []) do
-    case columns do
-      [] -> {"*", []}
-      _ -> {Enum.map_join(columns, ", ", &cql_identifier/1), []}
-    end
-  end
-
-  defp build_select_clause(_table, columns, nil, aggregates)
-       when is_list(columns) and is_list(aggregates) and aggregates != [] do
-    col_clause = Enum.map_join(columns, ", ", &cql_identifier/1)
-
-    {"#{col_clause}, #{build_aggregate_clause(aggregates)}", []}
-  end
-
-  defp build_select_clause(_table, nil, %{column: column, distinct?: true}, _aggregates) do
     {"DISTINCT #{cql_identifier(column)}", []}
   end
 
-  defp build_select_clause(_table, nil, distinct_columns, nil) when is_list(distinct_columns) do
+  # A distinct selection. The data layer validates that the columns can be
+  # selected distinctly (CQL only allows it over the partition key) before
+  # they get here.
+  defp build_select_clause(
+         _table,
+         _columns,
+         distinct_columns,
+         aggregates,
+         _group_by
+       )
+       when is_list(distinct_columns) and (aggregates == nil or aggregates == []) do
     cols = Enum.map_join(distinct_columns, ", ", &cql_identifier/1)
     {"DISTINCT #{cols}", []}
   end
 
-  defp build_select_clause(_table, nil, nil, aggregates)
-       when is_list(aggregates) and aggregates != [] do
-    {build_aggregate_clause(aggregates), []}
+  defp build_select_clause(_table, nil, nil, aggregates, _group_by)
+       when aggregates == nil or aggregates == [] do
+    {"*", []}
   end
 
-  defp build_select_clause(_table, _select, _distinct, _aggregates) do
+  defp build_select_clause(_table, [], nil, aggregates, _group_by)
+       when aggregates == nil or aggregates == [] do
+    {"*", []}
+  end
+
+  # An empty column list selects every column; a non-empty one selects those
+  # columns. The empty list is matched by the clause above, so the columns
+  # reaching this clause are never empty.
+  defp build_select_clause(_table, columns, nil, aggregates, _group_by)
+       when is_list(columns) and columns != [] and (aggregates == nil or aggregates == []) do
+    {Enum.map_join(columns, ", ", &cql_identifier/1), []}
+  end
+
+  defp build_select_clause(_table, nil, nil, aggregates, group_by)
+       when is_list(aggregates) and aggregates != [] do
+    aggregate_clause = build_aggregate_clause(aggregates)
+
+    # A grouped aggregate read selects the columns it groups by alongside the
+    # aggregate: CQL requires every selected column that is not aggregated to
+    # appear in the `GROUP BY` clause.
+    case group_by do
+      group_by when is_list(group_by) and group_by != [] ->
+        group_clause = Enum.map_join(group_by, ", ", &cql_identifier/1)
+
+        {"#{group_clause}, #{aggregate_clause}", []}
+
+      _ ->
+        {aggregate_clause, []}
+    end
+  end
+
+  defp build_select_clause(_table, columns, nil, aggregates, group_by)
+       when is_list(columns) and is_list(aggregates) and aggregates != [] do
+    col_clause = Enum.map_join(columns, ", ", &cql_identifier/1)
+    aggregate_clause = build_aggregate_clause(aggregates)
+
+    # A grouped aggregate read selects the columns it groups by alongside the
+    # aggregate: CQL requires every selected column that is not aggregated to
+    # appear in the `GROUP BY` clause.
+    case group_by do
+      group_by when is_list(group_by) and group_by != [] ->
+        group_clause = Enum.map_join(group_by, ", ", &cql_identifier/1)
+
+        {"#{group_clause}, #{aggregate_clause}", []}
+
+      _ ->
+        {"#{col_clause}, #{aggregate_clause}", []}
+    end
+  end
+
+  defp build_select_clause(_table, _select, _distinct, _aggregates, _group_by) do
     {"*", []}
   end
 
@@ -236,17 +316,23 @@ defmodule AshScylla.DataLayer.QueryBuilder do
       %{kind: :count, name: name, field: field} ->
         "COUNT(#{cql_identifier(field)}) AS #{cql_identifier(name)}"
 
-      %{kind: :sum, name: name, field: field} ->
-        "SUM(#{cql_identifier(field)}) AS #{cql_identifier(name)}"
+      %{kind: kind, name: name, field: field} when kind in [:sum, :avg, :min, :max] ->
+        # CQL has no `SUM(*)`, `AVG(*)`, `MIN(*)` or `MAX(*)`: the aggregate
+        # has to be computed over a concrete field.
+        field =
+          case field do
+            nil ->
+              raise AshScylla.Error,
+                message:
+                  "A #{String.upcase(to_string(kind))} aggregate does not name the field it " <>
+                    "is computed over. CQL has no #{String.upcase(to_string(kind))}(*) — an " <>
+                    "aggregate has to be computed over a concrete field."
 
-      %{kind: :avg, name: name, field: field} ->
-        "AVG(#{cql_identifier(field)}) AS #{cql_identifier(name)}"
+            field ->
+              cql_identifier(field)
+          end
 
-      %{kind: :min, name: name, field: field} ->
-        "MIN(#{cql_identifier(field)}) AS #{cql_identifier(name)}"
-
-      %{kind: :max, name: name, field: field} ->
-        "MAX(#{cql_identifier(field)}) AS #{cql_identifier(name)}"
+        "#{String.upcase(to_string(kind))}(#{field}) AS #{cql_identifier(name)}"
 
       %{kind: kind, name: name} ->
         unsupported_aggregate_warning(kind)
@@ -395,38 +481,112 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   end
 
   # ============================================================================
-  # Keyset (token-based) pagination builder
+  # Keyset pagination builder
   # ============================================================================
 
   @doc """
-  Builds keyset pagination clause using TOKEN() function.
+  Builds the keyset pagination clause.
 
-  Keyset pagination is more efficient than OFFSET for large datasets.
-  It uses the CQL TOKEN() function on partition keys to fetch pages.
+  Two shapes are supported.
 
-  ## Examples
+  The **token** shape compares partitions by their token:
 
-      # For a single partition key column:
-      build_keyset_clause(%{partition_keys: [:id], values: [last_id], direction: :after})
-      # => {"WHERE TOKEN(id) > TOKEN(?)", [last_id]}
+      build_keyset_clause(%{mode: :token, columns: [:id], values: [last_id], direction: :after})
+      # => {"TOKEN(id) > TOKEN(?)", [last_id]}
 
-      # For composite partition keys:
-      build_keyset_clause(%{partition_keys: [:org_id, :id], values: [last_org, last_id], direction: :after})
-      # => {"WHERE TOKEN(org_id, id) > TOKEN(?, ?)", [last_org, last_id]}
+  The **partition** shape compares the clustering columns within a partition:
+
+      build_keyset_clause(%{mode: :partition, columns: [:id, :version], values: [last_id, last_version], direction: :after})
+      # => {"id = ? AND version > ?", [last_id, last_version]}
+
+  The legacy shape — `%{partition_keys: keys, values: values, direction: direction}`
+  — is the token shape, rendered with its own `WHERE` prefix.
   """
   @spec build_keyset_clause(map()) :: {String.t(), list()}
-  def build_keyset_clause(%{partition_keys: keys, values: values, direction: direction})
-      when is_list(keys) and is_list(values) do
-    token_op = if direction == :before, do: "<", else: ">"
+  def build_keyset_clause(nil), do: {"", []}
 
-    key_list = Enum.map_join(keys, ", ", &cql_identifier/1)
-    placeholder_list = Enum.map_join(Enum.to_list(1..length(values)), ", ", fn _ -> "?" end)
+  def build_keyset_clause(%{partition_keys: keys, values: values} = keyset) do
+    direction = Map.get(keyset, :direction, :after)
 
-    {"WHERE TOKEN(#{key_list}) #{token_op} TOKEN(#{placeholder_list})", values}
+    {clause, params} =
+      build_keyset_clause(
+        %{mode: :token, columns: keys, values: values, direction: direction},
+        %MapSet{},
+        %{}
+      )
+
+    {"WHERE #{clause}", params}
   end
 
-  def build_keyset_clause(%{partition_keys: keys, values: values}) do
-    build_keyset_clause(%{partition_keys: keys, values: values, direction: :after})
+  def build_keyset_clause(keyset), do: build_keyset_clause(keyset, %MapSet{}, %{})
+
+  @doc """
+  Builds the keyset pagination clause, typing the bound values against the
+  resource's declared column types.
+  """
+  @spec build_keyset_clause(map() | nil, MapSet.t(), map()) :: {String.t(), list()}
+  def build_keyset_clause(nil, _uuid_fields, _cql_types), do: {"", []}
+
+  def build_keyset_clause(
+        %{mode: :token, columns: columns, values: values, direction: direction},
+        uuid_fields,
+        cql_types
+      ) do
+    op = if direction == :before, do: "<", else: ">"
+
+    key_list = Enum.map_join(columns, ", ", &cql_identifier/1)
+    placeholders = Enum.map_join(Enum.to_list(1..length(values)//1), ", ", fn _ -> "?" end)
+
+    params =
+      columns
+      |> Enum.zip(values)
+      |> Enum.map(fn {column, value} -> typed_param(column, value, uuid_fields, cql_types) end)
+
+    {"TOKEN(#{key_list}) #{op} TOKEN(#{placeholders})", params}
+  end
+
+  def build_keyset_clause(
+        %{
+          mode: :partition,
+          columns: [partition, clustering],
+          values: [partition_value, clustering_value],
+          direction: direction
+        },
+        uuid_fields,
+        cql_types
+      ) do
+    op = if direction == :before, do: "<", else: ">"
+
+    params = [
+      typed_param(partition, partition_value, uuid_fields, cql_types),
+      typed_param(clustering, clustering_value, uuid_fields, cql_types)
+    ]
+
+    {"#{cql_identifier(partition)} = ? AND #{cql_identifier(clustering)} #{op} ?", params}
+  end
+
+  def build_keyset_clause(
+        %{partition_keys: keys, values: values, direction: direction},
+        uuid_fields,
+        cql_types
+      ) do
+    build_keyset_clause(
+      %{mode: :token, columns: keys, values: values, direction: direction},
+      uuid_fields,
+      cql_types
+    )
+  end
+
+  def build_keyset_clause(
+        %{partition_keys: keys, values: values},
+        uuid_fields,
+        cql_types
+      ) do
+    build_keyset_clause(
+      %{mode: :token, columns: keys, values: values, direction: :after},
+      uuid_fields,
+      cql_types
+    )
   end
 
   # ============================================================================
@@ -490,6 +650,54 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     :overlaps => "CONTAINS"
   }
 
+  # The operators and functions the query builder can translate into CQL.
+  #
+  # The list is derived from the tables above, so it cannot drift away from
+  # what the translator actually supports. Ash asks the data layer whether a
+  # filter expression is supported *before* it builds it, which is what keeps
+  # an unsupported operator from reaching the translator — where it used to be
+  # silently turned into an equality test.
+  # The operators that are handled by a dedicated clause rather than by the
+  # comparison table.
+  @supported_filter_operators [
+    :in,
+    :is_nil,
+    :exists,
+    :and,
+    :or,
+    :token,
+    :fragment,
+    :contains,
+    :contains_key,
+    :starts_with,
+    :ends_with,
+    :string_starts_with,
+    :string_ends_with
+  ]
+
+  @doc """
+  Returns true when the given filter expression can be translated into CQL.
+
+  The expression is the operator or function Ash is about to use — for
+  example `%Ash.Query.Operator.Eq{}` or `%Ash.Query.Function.Fragment{}`.
+
+  An *operator* the query builder cannot translate is reported as
+  unsupported, so that Ash refuses the request instead of building a filter
+  that would mean something else.
+
+  A *function* is reported as supported: the data layer evaluates function
+  expressions in Elixir when it computes a calculation, and Ash consults this
+  same capability while hydrating a calculation's expression. The translator
+  still rejects a function that cannot be expressed in a WHERE clause.
+  """
+  @spec supported_filter_expr?(term()) :: boolean()
+  def supported_filter_expr?(%{__operator__?: true, operator: operator}) do
+    Map.has_key?(@operator_mapping, operator) or operator in @supported_filter_operators
+  end
+
+  def supported_filter_expr?(%{__function__?: true}), do: true
+  def supported_filter_expr?(_), do: false
+
   @operator_values %{
     :eq => "?",
     :== => "?",
@@ -539,7 +747,23 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   end
 
   defp operator_cql(op, _right, params) do
-    {Map.get(@operator_mapping, op, "="), Map.get(@operator_values, op, "?"), params}
+    # Falling back to `=` here would silently change the meaning of the
+    # filter: an operator CQL cannot express would become an equality test
+    # and quietly return the wrong rows. The operator is rejected instead.
+    cql_op =
+      case Map.fetch(@operator_mapping, op) do
+        {:ok, cql_op} ->
+          cql_op
+
+        :error ->
+          raise AshScylla.Error,
+            message:
+              "The operator `#{inspect(op)}` cannot be expressed in CQL. " <>
+                "Supported operators are: " <>
+                "#{Enum.map_join(Map.keys(@operator_mapping), ", ", &inspect/1)}."
+      end
+
+    {cql_op, Map.get(@operator_values, op, "?"), params}
   end
 
   @doc """
@@ -626,6 +850,31 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   end
 
   def filter_to_cql(%{name: :ends_with, args: [left, right]}, uuid_fields, cql_types) do
+    filter_to_cql(%{operator: :ends_with, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  # The same three, in the shape Ash's function structs use.
+  def filter_to_cql(
+        %{__function__?: true, name: :contains, arguments: [left, right]},
+        uuid_fields,
+        cql_types
+      ) do
+    filter_to_cql(%{operator: :contains, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(
+        %{__function__?: true, name: :string_starts_with, arguments: [left, right]},
+        uuid_fields,
+        cql_types
+      ) do
+    filter_to_cql(%{operator: :starts_with, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(
+        %{__function__?: true, name: :string_ends_with, arguments: [left, right]},
+        uuid_fields,
+        cql_types
+      ) do
     filter_to_cql(%{operator: :ends_with, left: left, right: right}, uuid_fields, cql_types)
   end
 
@@ -806,14 +1055,7 @@ defmodule AshScylla.DataLayer.QueryBuilder do
          Enum.map(values, &typed_param(field_name, &1, uuid_fields, cql_types))}
 
       :error ->
-        raise AshScylla.Error,
-          message:
-            "CQL does not support OR across different fields or with non-equality operators. " <>
-              "Found: or(#{inspect(deeply_unwrap_expr(left))}, #{inspect(deeply_unwrap_expr(right))}). " <>
-              "Workarounds: (1) redesign the table with a canonical partition key, " <>
-              "(2) split into two queries and merge in application code, " <>
-              "or (3) rewrite same-field OR as IN.",
-          or_split: {left, right}
+        or_split_error(left, right)
     end
   end
 
@@ -929,7 +1171,23 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   end
 
   defp raw_comparison_cql(op, raw_value, left_cql, left_params, name, uuid_fields, cql_types) do
-    cql_op = Map.get(@operator_mapping, op, "=")
+    cql_op =
+      case Map.fetch(@operator_mapping, op) do
+        {:ok, cql_op} ->
+          cql_op
+
+        :error ->
+          # Falling back to `=` here would silently change the meaning of the
+          # filter: an operator CQL cannot express would become an equality
+          # test and quietly return the wrong rows. The operator is rejected
+          # instead.
+          raise AshScylla.Error,
+            message:
+              "The operator `#{inspect(op)}` cannot be expressed in CQL. " <>
+                "Supported operators are: " <>
+                "#{Enum.map_join(Map.keys(@operator_mapping), ", ", &inspect/1)}."
+      end
+
     cql_val = Map.get(@operator_values, op, "?")
 
     {"#{left_cql} #{cql_op} #{cql_val}",
@@ -1476,6 +1734,27 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     do: Enum.flat_map(arguments, &extract_filter_columns/1)
 
   defp extract_filter_columns(_), do: []
+
+  @doc """
+  Raises the error used for a disjunction that CQL cannot express.
+
+  The error carries the two operands in its `:or_split` field, which is how
+  the data layer recognises that the query has to be split into two queries
+  and merged. Both `AshScylla.DataLayer.FilterValidator.validate_or_filters/1`
+  and the query builder use this function so that the error — and therefore
+  the split — is identical whichever of them rejects the disjunction.
+  """
+  @spec or_split_error(term(), term()) :: no_return()
+  def or_split_error(left, right) do
+    raise AshScylla.Error,
+      message:
+        "CQL does not support OR across different fields or with non-equality operators. " <>
+          "Found: or(#{inspect(deeply_unwrap_expr(left))}, #{inspect(deeply_unwrap_expr(right))}). " <>
+          "Workarounds: (1) redesign the table with a canonical partition key, " <>
+          "(2) split into two queries and merge in application code, " <>
+          "or (3) rewrite same-field OR as IN.",
+      or_split: {left, right}
+  end
 
   # Attempt to rewrite an OR-of-eq on the same field to IN (CQL doesn't support OR).
   # Returns {:ok, {field_name, values}} or :error.

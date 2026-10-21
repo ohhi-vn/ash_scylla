@@ -266,6 +266,11 @@ defmodule AshScylla.MixHelpers do
       |> Path.join("**/*.ex")
       |> Path.wildcard()
     end)
+    # Skip dot-files. On filesystems that cannot store extended attributes
+    # natively (exFAT, SMB, many network mounts) macOS writes an AppleDouble
+    # companion file (`._<name>`) next to every file it creates. Those
+    # companions also end in `.ex` and are not valid Elixir source.
+    |> Enum.reject(&String.starts_with?(Path.basename(&1), "."))
     |> Enum.map(&file_to_module/1)
     |> Enum.reject(&is_nil/1)
     |> Enum.filter(fn module ->

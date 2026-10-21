@@ -21,8 +21,13 @@ defmodule AshScylla.Search.IntegrationTest do
   alias AshScylla.ScyllaContainer, warn: false
   alias AshScylla.Search.Analyzer
   alias AshScylla.Search.Storage
-
   @moduletag :integration
+
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   @keyspace "ash_scylla_search_test"
   @table_terms "search_post_terms"
   @table_fields "search_post_fields"
@@ -348,8 +353,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "table schema" do
     test "creates search_post_terms table successfully", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       result = xq(conn, "SELECT table_name FROM system_schema.tables
         WHERE keyspace_name = '#{@keyspace}' AND table_name = '#{@table_terms}'")
 
@@ -357,8 +360,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "creates search_post_fields table successfully", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       result = xq(conn, "SELECT table_name FROM system_schema.tables
         WHERE keyspace_name = '#{@keyspace}' AND table_name = '#{@table_fields}'")
 
@@ -366,8 +367,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "search_post_terms has correct partition key", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       result = xq(conn, "SELECT column_name, kind FROM system_schema.columns
         WHERE keyspace_name = '#{@keyspace}' AND table_name = '#{@table_terms}'")
 
@@ -388,13 +387,11 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "single-term index and lookup" do
     test "inserts a term and retrieves it via exact lookup", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "phoenix", 2))
       xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'phoenix': 1}
-        WHERE post_id = #{post_id} AND field = 0")
+        WHERE post_id = #{post_id} AND field = '0'")
 
       result = select_term(conn, "phoenix")
 
@@ -403,15 +400,13 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "inserts multiple terms for same post and retrieves all", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "elixir", 1))
       xq(conn, insert_term(post_id, "phoenix", 3))
 
       xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'elixir': 1, 'phoenix': 3}
-        WHERE post_id = #{post_id} AND field = 1")
+        WHERE post_id = #{post_id} AND field = '1'")
 
       r1 = select_term(conn, "elixir")
       r2 = select_term(conn, "phoenix")
@@ -421,8 +416,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "properly distributes terms across shards", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
       term = "framework"
 
@@ -439,9 +432,7 @@ defmodule AshScylla.Search.IntegrationTest do
       assert found_shard == shard
     end
 
-    test "shard_for returns consistent results", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
+    test "shard_for returns consistent results", %{conn: _conn} do
       s1 = Storage.shard_for("phoenix")
       s2 = Storage.shard_for("phoenix")
       s3 = Storage.shard_for("phoenix")
@@ -457,8 +448,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "multi-term index with frequencies" do
     test "stores and retrieves term frequencies correctly", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "phoenix", 5))
@@ -472,8 +461,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "document-level postings upsert the same term to a single row", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "phoenix", 3))
@@ -492,8 +479,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "multi-word AND search" do
     test "finds documents containing all query terms", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post1 = uid()
       post2 = uid()
       post3 = uid()
@@ -520,8 +505,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "returns empty when no document matches all terms", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post1 = uid()
 
       xq(conn, insert_term(post1, "elixir", 1))
@@ -529,8 +512,8 @@ defmodule AshScylla.Search.IntegrationTest do
       r_elixir = select_term(conn, "elixir")
       r_python = select_term(conn, "python")
 
-      elixir_posts = MapSet.new(Enum.map(r_elixir.rows, fn [pid, _, _] -> pid end))
-      python_posts = MapSet.new(Enum.map(r_python.rows, fn [pid, _, _] -> pid end))
+      elixir_posts = MapSet.new(Enum.map(r_elixir.rows, fn [pid, _] -> pid end))
+      python_posts = MapSet.new(Enum.map(r_python.rows, fn [pid, _] -> pid end))
 
       assert MapSet.intersection(elixir_posts, python_posts) |> MapSet.size() == 0
     end
@@ -542,25 +525,28 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "document updates" do
     test "removes old terms and adds new terms on update", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "phoenix", 2))
       xq(conn, insert_term(post_id, "elixir", 1))
       xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'phoenix': 2, 'elixir': 1}
-        WHERE post_id = #{post_id} AND field = 0")
+        WHERE post_id = #{post_id} AND field = '0'")
 
       r_before = select_term(conn, "phoenix")
       assert r_before.num_rows >= 1
 
       xq(conn, delete_term_rows(post_id, "phoenix"))
-      xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = terms - {'phoenix'}
-        WHERE post_id = #{post_id} AND field = 0")
+
+      # `terms` is a `map<text, smallint>`; ScyllaDB does not support
+      # arithmetic on maps (`terms - {...}` / `terms + {...}` are rejected),
+      # so the map is rewritten wholesale — the same approach the indexer's
+      # updater takes (see `AshScylla.Search.Indexer.Updater`).
+      xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'elixir': 1}
+        WHERE post_id = #{post_id} AND field = '0'")
 
       xq(conn, insert_term(post_id, "framework", 3))
-      xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = terms + {'framework'}
-        WHERE post_id = #{post_id} AND field = 0")
+      xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'elixir': 1, 'framework': 3}
+        WHERE post_id = #{post_id} AND field = '0'")
 
       r_after_phoenix = select_term(conn, "phoenix")
       r_after_framework = select_term(conn, "framework")
@@ -572,7 +558,7 @@ defmodule AshScylla.Search.IntegrationTest do
       assert post_id in framework_posts
 
       r_fields = xq(conn, "SELECT terms FROM #{full_table(@table_fields)}
-        WHERE post_id = #{post_id} AND field = 0")
+        WHERE post_id = #{post_id} AND field = '0'")
       [[stored_terms]] = r_fields.rows
       assert Map.has_key?(stored_terms, "elixir")
       assert Map.has_key?(stored_terms, "framework")
@@ -586,19 +572,17 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "document deletion" do
     test "removes all index entries for a deleted document", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "phoenix", 2))
       xq(conn, insert_term(post_id, "framework", 1))
       xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'phoenix': 1}
-        WHERE post_id = #{post_id} AND field = 0")
+        WHERE post_id = #{post_id} AND field = '0'")
       xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {'framework': 1}
-        WHERE post_id = #{post_id} AND field = 1")
+        WHERE post_id = #{post_id} AND field = '1'")
 
       r_before = select_term(conn, "phoenix")
-      assert Enum.map(r_before.rows, fn [pid, _, _] -> pid end) |> Enum.member?(post_id)
+      assert Enum.map(r_before.rows, fn [pid, _] -> pid end) |> Enum.member?(post_id)
 
       xq(conn, delete_term_rows(post_id, "phoenix"))
       xq(conn, delete_term_rows(post_id, "framework"))
@@ -625,8 +609,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "analyzer pipeline" do
     test "indexes analyzed terms and finds them via stemmed lookup", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
       text = "Running Phoenix Framework applications"
 
@@ -638,7 +620,7 @@ defmodule AshScylla.Search.IntegrationTest do
 
       unique_terms = Enum.map(terms, &elem(&1, 0))
       xq(conn, "UPDATE #{full_table(@table_fields)} SET terms = {#{format_map(unique_terms)}}
-        WHERE post_id = #{post_id} AND field = 0")
+        WHERE post_id = #{post_id} AND field = '0'")
 
       r_run = select_term(conn, "run")
       r_phoenix = select_term(conn, "phoenix")
@@ -647,10 +629,8 @@ defmodule AshScylla.Search.IntegrationTest do
       assert r_phoenix.num_rows >= 1
     end
 
-    test "stop words are excluded from index", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
-      post_id = uid()
+    test "stop words are excluded from index", %{conn: _conn} do
+      _post_id = uid()
       text = "The quick brown fox is very fast"
 
       terms = Analyzer.analyze(text)
@@ -664,10 +644,8 @@ defmodule AshScylla.Search.IntegrationTest do
       assert "fast" in term_names
     end
 
-    test "stemmer reduces variations to root form", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
-      post1 = uid()
+    test "stemmer reduces variations to root form", %{conn: _conn} do
+      _post1 = uid()
 
       type1 = Analyzer.analyze("running")
       type2 = Analyzer.analyze("runs")
@@ -689,8 +667,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "pagination" do
     test "paginates search results correctly", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       posts = Enum.map(1..25, fn _ -> uid() end)
 
       Enum.each(posts, fn post_id ->
@@ -711,8 +687,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "empty search returns no results", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       result = select_term(conn, "nonexistent_term_xyz")
 
       assert result.num_rows == 0
@@ -725,8 +699,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "storage helpers" do
     test "create_post_terms_cql generates valid CQL", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       cql = Storage.create_post_terms_cql(@keyspace)
       assert String.contains?(cql, "CREATE TABLE IF NOT EXISTS")
       assert String.contains?(cql, @table_terms)
@@ -736,8 +708,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "create_post_fields_cql generates valid CQL", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       cql = Storage.create_post_fields_cql(@keyspace)
       assert String.contains?(cql, "CREATE TABLE IF NOT EXISTS")
       assert String.contains?(cql, @table_fields)
@@ -746,9 +716,7 @@ defmodule AshScylla.Search.IntegrationTest do
       xq(conn, cql)
     end
 
-    test "shard_for returns values in range", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
+    test "shard_for returns values in range", %{conn: _conn} do
       Enum.each(1..100, fn i ->
         shard = Storage.shard_for("term_#{i}")
         assert shard >= 0
@@ -763,8 +731,6 @@ defmodule AshScylla.Search.IntegrationTest do
 
   describe "edge cases" do
     test "handles terms with special characters", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
       term = "c++"
 
@@ -775,8 +741,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "handles Unicode terms", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
       term = "テスト"
 
@@ -788,8 +752,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "handles duplicate inserts gracefully", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
 
       xq(conn, insert_term(post_id, "phoenix", 5))
@@ -803,8 +765,6 @@ defmodule AshScylla.Search.IntegrationTest do
     end
 
     test "handles large batch of terms", %{conn: conn} do
-      if is_nil(conn), do: skip_scylla()
-
       post_id = uid()
       terms = Enum.map(1..50, fn i -> "term_#{i}" end)
 
@@ -817,10 +777,6 @@ defmodule AshScylla.Search.IntegrationTest do
       result = select_term(conn, "term_25")
       assert result.num_rows == 1
     end
-  end
-
-  defp skip_scylla do
-    Logger.warning("No ScyllaDB connection available — skipping test")
   end
 
   defp format_map(terms) do

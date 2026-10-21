@@ -7,6 +7,7 @@ defmodule AshScylla.DataLayerFakeRepoTest do
 
   use ExUnit.Case, async: false
 
+  alias Ash.Resource.Info
   alias AshScylla.DataLayer
   alias AshScylla.DataLayer.Types
 
@@ -96,6 +97,39 @@ defmodule AshScylla.DataLayerFakeRepoTest do
 
     code_interface do
       define(:create, action: :create)
+    end
+
+    actions do
+      defaults([:create, :read, :update, :destroy])
+    end
+  end
+
+  defmodule CoverageIdentityResource do
+    @moduledoc false
+
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl, only: [scylla: 1]
+
+    scylla do
+      repo(FakeCoverageRepo)
+      table("coverage_identity")
+      keyspace("coverage_ks")
+      lwt(true)
+    end
+
+    attributes do
+      uuid_primary_key(:id)
+      attribute(:name, :string, public?: true)
+    end
+
+    # An identity over the primary key, and one over a column that is not
+    # part of it.
+    identities do
+      identity(:by_primary_key, [:id])
+      identity(:by_name, [:name])
     end
 
     actions do
@@ -215,6 +249,23 @@ defmodule AshScylla.DataLayerFakeRepoTest do
   end
 
   defp page(rows, columns \\ nil), do: {:ok, %Xandra.Page{content: rows, columns: columns}}
+
+  # Runs `fun` with the relationship aggregates computed by the given path.
+  #
+  # The grouped path is the default; the per-record path is the one that
+  # issues a statement per record, and it is what the tests that assert the
+  # per-record statements exercise.
+  defp with_aggregate_strategy(strategy, fun) do
+    original = Application.get_env(:ash_scylla, :relationship_aggregate_strategy, :grouped)
+
+    Application.put_env(:ash_scylla, :relationship_aggregate_strategy, strategy)
+
+    try do
+      fun.()
+    after
+      Application.put_env(:ash_scylla, :relationship_aggregate_strategy, original)
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # create/2 — insert + fetch_by_primary_key branches
@@ -528,6 +579,66 @@ defmodule AshScylla.DataLayerFakeRepoTest do
   end
 
   # ---------------------------------------------------------------------------
+  # upsert/4 — the identity it is given determines the matched columns
+  # ---------------------------------------------------------------------------
+
+  describe "upsert/4 — the supplied identity" do
+    defp identity_changeset do
+      %Ash.Changeset{
+        attributes: %{id: @uuid, name: "v2"},
+        filter: nil,
+        atomics: [],
+        casted_attributes: %{},
+        data: %CoverageIdentityResource{id: @uuid}
+      }
+    end
+
+    test "an identity over the primary key is accepted and the upsert proceeds" do
+      FakeCoverageRepo.enqueue([page([[true]])])
+
+      identity = Info.identity(CoverageIdentityResource, :by_primary_key)
+
+      assert {:ok, record} =
+               DataLayer.upsert(CoverageIdentityResource, identity_changeset(), [:id], identity)
+
+      assert record.id == @uuid
+    end
+
+    test "an identity over columns other than the primary key is refused" do
+      identity = Info.identity(CoverageIdentityResource, :by_name)
+
+      error =
+        assert_raise AshScylla.Error, fn ->
+          DataLayer.upsert(CoverageIdentityResource, identity_changeset(), [:name], identity)
+        end
+
+      # The error names the identity, the columns it names, and the primary
+      # key the upsert can actually match on.
+      assert error.message =~ "by_name"
+      assert error.message =~ inspect([:name])
+      assert error.message =~ inspect([:id])
+    end
+
+    test "an upsert with no identity still delegates to the plain upsert path" do
+      FakeCoverageRepo.enqueue([page([[true]])])
+
+      assert {:ok, record} =
+               DataLayer.upsert(CoverageIdentityResource, identity_changeset(), [:id], nil)
+
+      assert record.id == @uuid
+    end
+
+    test "a value that is not an identity is treated as no identity" do
+      FakeCoverageRepo.enqueue([page([[true]])])
+
+      assert {:ok, record} =
+               DataLayer.upsert(CoverageIdentityResource, identity_changeset(), [:id], :not_an_id)
+
+      assert record.id == @uuid
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # bulk_create/3 — chunking and option normalization
   # ---------------------------------------------------------------------------
 
@@ -713,13 +824,15 @@ defmodule AshScylla.DataLayerFakeRepoTest do
       records = [%{id: @uuid, parent_id: parent_id, aggregates: %{}}]
 
       [record] =
-        DataLayer.attach_aggregates(
-          records,
-          [aggregate],
-          CoverageChildResource,
-          FakeCoverageRepo,
-          []
-        )
+        with_aggregate_strategy(:per_record, fn ->
+          DataLayer.attach_aggregates(
+            records,
+            [aggregate],
+            CoverageChildResource,
+            FakeCoverageRepo,
+            []
+          )
+        end)
 
       assert record.aggregates.parent_score == 9
     end
@@ -739,13 +852,15 @@ defmodule AshScylla.DataLayerFakeRepoTest do
       records = [%{id: @uuid, parent_id: Ash.UUID.generate(), aggregates: %{}}]
 
       [record] =
-        DataLayer.attach_aggregates(
-          records,
-          [aggregate],
-          CoverageChildResource,
-          FakeCoverageRepo,
-          []
-        )
+        with_aggregate_strategy(:per_record, fn ->
+          DataLayer.attach_aggregates(
+            records,
+            [aggregate],
+            CoverageChildResource,
+            FakeCoverageRepo,
+            []
+          )
+        end)
 
       assert record.aggregates.parent_score == 0
     end

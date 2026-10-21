@@ -438,7 +438,7 @@ defmodule AshScylla.DataLayerTypeMappingTest do
     test "distinct allows partition-key-only columns and rejects others" do
       q = %AshScylla.Query{repo: FakeRepoShim, table: "t"}
 
-      assert {:ok, %{select: [:id]}} = DataLayer.distinct(q, [:id], TestResource)
+      assert {:ok, %{distinct: [:id]}} = DataLayer.distinct(q, [:id], TestResource)
 
       assert {:error, _} = DataLayer.distinct(q, [:name], TestResource)
     end

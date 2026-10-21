@@ -143,6 +143,11 @@ defmodule AshScylla.DataLayer.Dsl do
   - `:ttl` - Default TTL for inserted records (in seconds)
   - `:lwt` - Enable Lightweight Transactions (LWT) for atomic upserts using `INSERT ... IF NOT EXISTS` (default: `false`)
 
+  - `:partition_key` - The column (or columns) the rows are distributed by —
+    the first element of the generated `PRIMARY KEY`
+  - `:clustering_key` - The column (or columns) that order the rows within a
+    partition, with an optional `order: :asc | :desc`
+
   - `:secondary_index` - Define secondary indexes for non-primary key columns
   - `:materialized_view` - Define materialized views with different primary key structure
   - `:pagination` - Pagination mode: `:token` (default) or `:offset` for offset-based pagination
@@ -157,7 +162,10 @@ defmodule AshScylla.DataLayer.Dsl do
   - `:change` - Define changes applied to changesets
   - `:validation` - Define attribute validations
   - `:pipeline` - Define action pipelines via pipe_through
-  - `:multitenancy` - Configure multitenancy strategy (:context or :attribute)
+  - `:multitenancy` - Configure the multitenancy strategy of the resource:
+    `:attribute` (the tenant is a column of the row), `:keyspace` (the tenant
+    selects the keyspace the statement is issued against), or `:context` (the
+    tenant is surfaced in the execution context)
   - `:code_interface` - Define code interface functions
   - `:relationship` - Define relationships (belongs_to, has_one, has_many, many_to_many)
   - `:action` - Define actions with extended options (accept, argument, change, validate, prepare, pagination, metadata, filter, soft?)
@@ -176,7 +184,10 @@ defmodule AshScylla.DataLayer.Dsl do
   - **Base filter** - Automatic filter applied to all queries (Ash 3.0)
   - **Default context** - Context merged into all queries (Ash 3.0)
   - **Identities** - Unique constraints for upsert operations (Ash 3.0)
-  - **Multitenancy** - Context-based and attribute-based strategies (Ash 3.0)
+  - **Multitenancy** - Attribute-based, keyspace-based and context-based
+    strategies (Ash 3.0)
+  - **Keyset pagination** - A cursor identifies a row, and the page that
+    follows it holds exactly the rows on the other side of it
   """
 
   alias AshScylla.DataLayer.Dsl
@@ -276,6 +287,8 @@ defmodule AshScylla.DataLayer.Dsl do
     base_filter: :set_option,
     default_context: :set_option,
     description: :set_option,
+    partition_key: :partition_key,
+    clustering_key: :clustering_key,
     secondary_index: :secondary_index,
     materialized_view: :materialized_view,
     identity: :identity,
@@ -308,6 +321,8 @@ defmodule AshScylla.DataLayer.Dsl do
 
   @spec scylla(keyword()) :: Macro.t()
   defmacro scylla(do: block) do
+    validate_block!(block)
+
     transformed =
       Macro.prewalk(block, fn
         {name, _, _} = node when is_atom(name) and is_map_key(@handlers, name) ->
@@ -335,6 +350,10 @@ defmodule AshScylla.DataLayer.Dsl do
       @ash_scylla_base_filter nil
       @ash_scylla_default_context nil
       @ash_scylla_description nil
+
+      # ── Physical key layout ──
+      @ash_scylla_partition_key nil
+      @ash_scylla_clustering_key []
 
       # ── Identity attributes ──
       @ash_scylla_identities []
@@ -387,6 +406,8 @@ defmodule AshScylla.DataLayer.Dsl do
         base_filter: @ash_scylla_base_filter,
         default_context: @ash_scylla_default_context,
         description: @ash_scylla_description,
+        partition_key: @ash_scylla_partition_key,
+        clustering_key: @ash_scylla_clustering_key,
         identities: @ash_scylla_identities,
         aggregates: @ash_scylla_aggregates,
         calculations: @ash_scylla_calculations,
@@ -401,8 +422,114 @@ defmodule AshScylla.DataLayer.Dsl do
       }
 
       def __ash_scylla__(key), do: Map.get(@ash_scylla_config, key)
+
+      # The `@repo` module attribute is read at compile time — a module
+      # attribute cannot be read once its module has been compiled — so it is
+      # captured here, after the whole resource has been declared.
+      @before_compile AshScylla.DataLayer.Dsl
     end
   end
+
+  @doc false
+  defmacro __before_compile__(env) do
+    repo = Module.get_attribute(env.module, :repo)
+
+    quote do
+      @doc false
+      def __ash_scylla_repo_attribute__, do: unquote(Macro.escape(repo))
+    end
+  end
+
+  # ============================================================================
+  # scylla/1 compile-time validation
+  # ============================================================================
+
+  # The consistency levels ScyllaDB understands.
+  @valid_consistency_levels [
+    :one,
+    :two,
+    :three,
+    :all,
+    :quorum,
+    :local_quorum,
+    :each_quorum
+  ]
+
+  # The pagination modes the data layer understands.
+  @valid_pagination_modes [:token, :offset]
+
+  # Validates the declarations of a `scylla` block.
+  #
+  # An option the block does not define, or an option whose value is not
+  # allowed, is refused when the resource is compiled — with a message that
+  # names the option. A declaration that is silently ignored is worse than
+  # one that is refused: it looks like it does something.
+  @spec validate_block!(term()) :: :ok
+  defp validate_block!(block) do
+    block
+    |> block_statements()
+    |> Enum.each(&validate_statement!/1)
+  end
+
+  defp block_statements({:__block__, _meta, statements}), do: statements
+  defp block_statements(block) when is_list(block), do: block
+  defp block_statements(block), do: [block]
+
+  defp validate_statement!({name, _meta, args}) when is_atom(name) do
+    unless Map.has_key?(@handlers, name) do
+      raise ArgumentError,
+            "Unknown option `#{inspect(name)}` in the `scylla` block. The options are: " <>
+              "#{Enum.map_join(Map.keys(@handlers), ", ", &inspect/1)}."
+    end
+
+    validate_value!(name, args)
+  end
+
+  defp validate_statement!(_statement), do: :ok
+
+  defp validate_value!(:consistency, [level]) when is_atom(level) do
+    unless level in @valid_consistency_levels do
+      raise ArgumentError,
+            "Invalid consistency level `#{inspect(level)}`. The valid levels are: " <>
+              "#{Enum.map_join(@valid_consistency_levels, ", ", &inspect/1)}."
+    end
+  end
+
+  defp validate_value!(:consistency, _args) do
+    raise ArgumentError, "The `consistency` option expects a consistency level."
+  end
+
+  defp validate_value!(:pagination, [mode]) when is_atom(mode) do
+    unless mode in @valid_pagination_modes do
+      raise ArgumentError,
+            "Invalid pagination mode `#{inspect(mode)}`. The valid modes are: " <>
+              "#{Enum.map_join(@valid_pagination_modes, ", ", &inspect/1)}."
+    end
+  end
+
+  defp validate_value!(:pagination, _args) do
+    raise ArgumentError, "The `pagination` option expects a pagination mode."
+  end
+
+  defp validate_value!(:lwt, [value]) when is_boolean(value), do: :ok
+
+  defp validate_value!(:lwt, _args) do
+    raise ArgumentError, "The `lwt` option expects `true` or `false`."
+  end
+
+  defp validate_value!(:ttl, [value]) when is_integer(value) and value >= 0, do: :ok
+
+  defp validate_value!(:ttl, _args) do
+    raise ArgumentError, "The `ttl` option expects a number of seconds."
+  end
+
+  defp validate_value!(:migrate, [value]) when is_boolean(value), do: :ok
+
+  defp validate_value!(:migrate, _args) do
+    raise ArgumentError, "The `migrate` option expects `true` or `false`."
+  end
+
+  defp validate_value!(_name, _args), do: :ok
 
   # ============================================================================
   # scylla/1 AST transformers
@@ -412,6 +539,8 @@ defmodule AshScylla.DataLayer.Dsl do
   # ============================================================================
 
   defp dispatch_handler(:set_option, node), do: transform_set_option(node)
+  defp dispatch_handler(:partition_key, node), do: transform_partition_key(node)
+  defp dispatch_handler(:clustering_key, node), do: transform_clustering_key(node)
   defp dispatch_handler(:secondary_index, node), do: transform_secondary_index(node)
   defp dispatch_handler(:materialized_view, node), do: transform_materialized_view(node)
   defp dispatch_handler(:identity, node), do: transform_identity(node)
@@ -437,6 +566,38 @@ defmodule AshScylla.DataLayer.Dsl do
   end
 
   defp transform_set_option(node), do: node
+
+  # `partition_key :id` / `partition_key [:org_id, :id]`
+  #
+  # The partition key is the column (or columns) the rows are distributed by.
+  # It is the first element of the generated `PRIMARY KEY` and the column a
+  # keyset cursor is compared against.
+  defp transform_partition_key({:partition_key, meta, [value]}) do
+    dsl_call(:__set_partition_key__, meta, value)
+  end
+
+  defp transform_partition_key({:partition_key, _meta, args}) do
+    raise ArgumentError,
+          "partition_key expects one column or a list of columns, got: #{inspect(args)}"
+  end
+
+  # `clustering_key :version` / `clustering_key [:a, :b], order: :desc`
+  #
+  # The clustering keys are the columns that order the rows *within* a
+  # partition. They are the remaining elements of the generated
+  # `PRIMARY KEY`.
+  defp transform_clustering_key({:clustering_key, meta, args}) do
+    {columns, order} =
+      case args do
+        [columns] -> {columns, :asc}
+        [columns, opts] when is_list(opts) -> {columns, Keyword.get(opts, :order, :asc)}
+        _ -> raise ArgumentError, "clustering_key expects a column or a list of columns"
+      end
+
+    dsl_call(:__set_clustering_key__, meta, quote(do: {unquote(columns), unquote(order)}))
+  end
+
+  defp transform_clustering_key(node), do: node
 
   defp transform_secondary_index({:secondary_index, meta, args}) do
     index_config =
@@ -570,11 +731,13 @@ defmodule AshScylla.DataLayer.Dsl do
   defp transform_multitenancy({:multitenancy, meta, [value]}) when is_list(value) do
     strategy = value[:strategy] || :context
     attribute = value[:attribute]
+    keyspace_prefix = value[:keyspace_prefix]
 
     mt_map =
       quote do: %{
               strategy: unquote(strategy),
-              attribute: unquote(attribute)
+              attribute: unquote(attribute),
+              keyspace_prefix: unquote(keyspace_prefix)
             }
 
     dsl_call(:__set_multitenancy__, meta, mt_map)
@@ -648,7 +811,12 @@ defmodule AshScylla.DataLayer.Dsl do
   # ============================================================================
 
   defp get_config(resource, key, default \\ nil) do
-    if function_exported?(resource, :__ash_scylla__, 1) do
+    # `function_exported?/3` returns false for a module that is not loaded
+    # yet, so the module has to be loaded first. Without this, a resource
+    # that has not been touched yet reports no configuration at all — and the
+    # data layer then says "No repo configured" for a resource that does
+    # declare one.
+    if Code.ensure_loaded?(resource) and function_exported?(resource, :__ash_scylla__, 1) do
       try do
         resource.__ash_scylla__(key)
       rescue
@@ -787,6 +955,28 @@ defmodule AshScylla.DataLayer.Dsl do
   def description(resource), do: get_config(resource, :description)
 
   @doc """
+  Gets the declared partition key of a resource.
+
+  Returns the list of columns the rows are distributed by — the first element
+  of the generated `PRIMARY KEY`. `nil` when the resource declares none, in
+  which case the first column of the primary key is the partition key.
+  """
+  @spec partition_key(module()) :: [atom()] | nil
+  def partition_key(resource), do: get_config(resource, :partition_key)
+
+  @doc """
+  Gets the declared clustering keys of a resource.
+
+  Returns a list of maps with keys:
+  - `:name` - the column name (atom)
+  - `:order` - the clustering order (`:asc` or `:desc`)
+
+  An empty list when the resource declares none.
+  """
+  @spec clustering_key(module()) :: [map()]
+  def clustering_key(resource), do: get_config(resource, :clustering_key, [])
+
+  @doc """
   Gets the identities defined for a resource.
 
   Returns a list of maps with keys:
@@ -854,6 +1044,23 @@ defmodule AshScylla.DataLayer.Dsl do
   """
   @spec multitenancy(module()) :: map() | nil
   def multitenancy(resource), do: get_config(resource, :multitenancy)
+
+  @doc """
+  Gets the repository a resource declares with the `@repo` module attribute.
+
+  The attribute is captured when the resource is compiled — a module
+  attribute cannot be read once its module has been compiled.
+  """
+  @spec repo_attribute(module()) :: module() | nil
+  def repo_attribute(resource) do
+    if function_exported?(resource, :__ash_scylla_repo_attribute__, 0) do
+      resource.__ash_scylla_repo_attribute__()
+    else
+      nil
+    end
+  rescue
+    _ -> nil
+  end
 
   @doc """
   Gets the code_interface configuration for a resource.
@@ -962,6 +1169,53 @@ defmodule AshScylla.DataLayer.Dsl do
   @spec __set_description__(module(), String.t()) :: :ok
   def __set_description__(module, value) when is_binary(value),
     do: put_attr(module, :ash_scylla_description, value)
+
+  # ── Physical key layout setters ──
+
+  @doc false
+  @spec __set_partition_key__(module(), atom() | list(atom())) :: :ok
+  def __set_partition_key__(module, columns) do
+    columns = List.wrap(columns)
+
+    if columns == [] or not Enum.all?(columns, &is_atom/1) do
+      raise ArgumentError,
+            "partition_key expects one column name or a list of column names, got: " <>
+              inspect(columns)
+    end
+
+    put_attr(module, :ash_scylla_partition_key, columns)
+  end
+
+  @doc false
+  @spec __set_clustering_key__(module(), {atom() | list(atom()), atom()}) :: :ok
+  def __set_clustering_key__(module, {columns, order}) do
+    columns = List.wrap(columns)
+
+    cond do
+      columns == [] ->
+        raise ArgumentError, "clustering_key expects at least one column name"
+
+      not Enum.all?(columns, &is_atom/1) ->
+        raise ArgumentError,
+              "clustering_key expects column names, got: #{inspect(columns)}"
+
+      order not in [:asc, :desc] ->
+        raise ArgumentError,
+              "clustering_key order must be :asc or :desc, got: #{inspect(order)}"
+
+      true ->
+        entries = Enum.map(columns, &%{name: &1, order: order})
+
+        # The clustering keys are read in the order they are declared — that
+        # order is the order of the columns in the generated `PRIMARY KEY` —
+        # so they are appended rather than prepended.
+        existing = Module.get_attribute(module, :ash_scylla_clustering_key) || []
+
+        Module.put_attribute(module, :ash_scylla_clustering_key, existing ++ entries)
+
+        :ok
+    end
+  end
 
   # ── Identity setters ──
 

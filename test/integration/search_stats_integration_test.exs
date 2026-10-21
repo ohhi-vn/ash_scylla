@@ -9,12 +9,14 @@ defmodule AshScylla.SearchStatsIntegrationTest do
 
   use ExUnit.Case, async: false
 
-  require Logger
-
   alias AshScylla.Search.{Indexer, Storage}
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defmodule StatsRepo do
     use AshScylla.Repo, otp_app: :ash_scylla
   end
@@ -106,77 +108,57 @@ defmodule AshScylla.SearchStatsIntegrationTest do
   end
 
   test "indexing a document produces consistent stats" do
-    if direct_connect?() do
-      assert Indexer.index(repo(), test_keyspace(), @uuid_a, %{
-               title: "elixir elixir phoenix",
-               body: "elixir guide"
-             }) == :ok
+    assert Indexer.index(repo(), test_keyspace(), @uuid_a, %{
+             title: "elixir elixir phoenix",
+             body: "elixir guide"
+           }) == :ok
 
-      assert counter("global", "total_docs") == 1
-      assert counter("doc", @uuid_a) == 5
-      assert counter("term", "elixir") == 1
-      assert counter("term", "phoenix") == 1
-      assert counter("term", "guid") == 1
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
-    end
+    assert counter("global", "total_docs") == 1
+    assert counter("doc", @uuid_a) == 5
+    assert counter("term", "elixir") == 1
+    assert counter("term", "phoenix") == 1
+    assert counter("term", "guid") == 1
   end
 
   test "update keeps statistics consistent" do
-    if direct_connect?() do
-      :ok =
-        Indexer.index(repo(), test_keyspace(), @uuid_a, %{title: "elixir elixir", body: "phoenix"})
+    :ok =
+      Indexer.index(repo(), test_keyspace(), @uuid_a, %{title: "elixir elixir", body: "phoenix"})
 
-      # body rewritten: phoenix disappears, guide appears.
-      :ok = Indexer.update(repo(), test_keyspace(), @uuid_a, %{body: "guide"})
+    # body rewritten: phoenix disappears, guide appears.
+    :ok = Indexer.update(repo(), test_keyspace(), @uuid_a, %{body: "guide"})
 
-      assert counter("global", "total_docs") == 1
-      assert counter("doc", @uuid_a) == 3
-      assert counter("term", "elixir") == 1
-      assert counter("term", "phoenix") == 0
-      assert counter("term", "guid") == 1
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
-    end
+    assert counter("global", "total_docs") == 1
+    assert counter("doc", @uuid_a) == 3
+    assert counter("term", "elixir") == 1
+    assert counter("term", "phoenix") == 0
+    assert counter("term", "guid") == 1
   end
 
   test "delete decrements statistics" do
-    if direct_connect?() do
-      :ok = Indexer.index(repo(), test_keyspace(), @uuid_a, %{title: "elixir guide"})
-      :ok = Indexer.index(repo(), test_keyspace(), @uuid_b, %{title: "elixir"})
+    :ok = Indexer.index(repo(), test_keyspace(), @uuid_a, %{title: "elixir guide"})
+    :ok = Indexer.index(repo(), test_keyspace(), @uuid_b, %{title: "elixir"})
 
-      assert counter("global", "total_docs") == 2
-      assert counter("term", "elixir") == 2
+    assert counter("global", "total_docs") == 2
+    assert counter("term", "elixir") == 2
 
-      :ok = Indexer.delete(repo(), test_keyspace(), @uuid_a)
+    :ok = Indexer.delete(repo(), test_keyspace(), @uuid_a)
 
-      assert counter("global", "total_docs") == 1
-      assert counter("doc", @uuid_a) == 0
-      assert counter("term", "elixir") == 1
-      assert counter("term", "guid") == 0
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
-    end
+    assert counter("global", "total_docs") == 1
+    assert counter("doc", @uuid_a) == 0
+    assert counter("term", "elixir") == 1
+    assert counter("term", "guid") == 0
   end
 
   test "stats read helpers round-trip through the index" do
-    if direct_connect?() do
-      :ok = Indexer.index(repo(), test_keyspace(), @uuid_a, %{title: "elixir guide"})
-      :ok = Indexer.index(repo(), test_keyspace(), @uuid_b, %{title: "elixir"})
+    :ok = Indexer.index(repo(), test_keyspace(), @uuid_a, %{title: "elixir guide"})
+    :ok = Indexer.index(repo(), test_keyspace(), @uuid_b, %{title: "elixir"})
 
-      assert Storage.fetch_doc_freqs(repo(), test_keyspace(), ["elixir", "guid", "absent"]) ==
-               {:ok, %{"elixir" => 2, "guid" => 1}}
+    assert Storage.fetch_doc_freqs(repo(), test_keyspace(), ["elixir", "guid", "absent"]) ==
+             {:ok, %{"elixir" => 2, "guid" => 1}}
 
-      assert Storage.fetch_total_docs(repo(), test_keyspace()) == {:ok, 2}
+    assert Storage.fetch_total_docs(repo(), test_keyspace()) == {:ok, 2}
 
-      assert Storage.fetch_doc_lengths(repo(), test_keyspace(), [@uuid_a, @uuid_b, "missing"]) ==
-               {:ok, %{@uuid_a => 2, @uuid_b => 1}}
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
-    end
+    assert Storage.fetch_doc_lengths(repo(), test_keyspace(), [@uuid_a, @uuid_b, "missing"]) ==
+             {:ok, %{@uuid_a => 2, @uuid_b => 1}}
   end
 end

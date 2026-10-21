@@ -4,7 +4,7 @@ defmodule AshScylla.MixProject do
   def project do
     [
       app: :ash_scylla,
-      version: "1.11.0",
+      version: "1.12.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -164,21 +164,55 @@ defmodule AshScylla.MixProject do
   defp aliases do
     [
       "test.ci": ["credo --strict", "test --exclude integration"],
+
+      # The default `mix test` runs the tests that do not need a database.
       test: ["test --exclude integration"],
       "test.unit": ["test --exclude integration"],
+
+      # The database-backed tests. They are skipped (not silently passed) when
+      # no database is reachable; see `AshScylla.Test.Database`.
       "test.integration": ["test --only integration"],
+
+      # The database-backed tests against an already-running ScyllaDB.
       "test.integration.direct": [
         "run --eval \"System.put_env(\\\"SCYLLA_DIRECT\\\", \\\"1\\\")\"",
+        "test --only integration"
+      ],
+
+      # The database-backed tests against an already-running ScyllaDB, failing
+      # the run when the database cannot be reached. This is what CI uses: a
+      # broken database service must not look like a green suite.
+      "test.integration.required": [
+        "run --eval \"System.put_env(\\\"SCYLLA_DIRECT\\\", \\\"1\\\")\"",
+        "run --eval \"System.put_env(\\\"ASH_SCYLLA_REQUIRE_DATABASE\\\", \\\"1\\\")\"",
         "test --only integration"
       ],
       "test.integration.apple_container": [
         "run --eval \"System.put_env(\\\"CONTAINER_ENGINE\\\", \\\"apple_container\\\")\"",
         "test --only integration"
       ],
+
+      # Every test, database-backed ones included.
+      "test.all": ["test --include integration"],
+
       # Testing & Coverage
       coveralls: ["test --cover", "coveralls.html"],
       # Code Quality
       quality: ["format --check-formatted", "credo --strict", "dialyzer"]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
+        "test.all": :test,
+        "test.ci": :test,
+        "test.unit": :test,
+        "test.integration": :test,
+        "test.integration.direct": :test,
+        "test.integration.required": :test,
+        "test.integration.apple_container": :test
+      ]
     ]
   end
 end

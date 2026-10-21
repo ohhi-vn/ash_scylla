@@ -46,6 +46,39 @@ defmodule AshScylla.ExtensionCallbacksTest do
     fun.()
   end
 
+  # Runs `fun` with the working directory set to a temporary project that
+  # contains a migration file in `priv/test_repo/migrations`.
+  #
+  # `AshScylla.Extension` resolves the migrations directory from the current
+  # working directory and the default repository's name, so a migration file
+  # has to exist for the migrate/setup paths to have anything to run. Creating
+  # it here keeps these tests self-contained — previously they silently
+  # depended on `test/integration/search_migration_integration_test.exs` having
+  # left a migration file behind in `priv/test_repo/migrations`, which made
+  # them fail depending on which tests ran before them.
+  defp with_migration_file(fun) do
+    root = unique_tmp("fvx_ext_migrations")
+    mig_dir = Path.join([root, "priv", "test_repo", "migrations"])
+    File.mkdir_p!(mig_dir)
+
+    File.write!(Path.join(mig_dir, "20260101000000_fvx_migration.exs"), """
+    defmodule Fvx.ExtMigration#{System.unique_integer([:positive])} do
+      use AshScylla.Schema
+
+      def change, do: ["CREATE TABLE fvx_ext (id uuid PRIMARY KEY)"]
+    end
+    """)
+
+    original_cwd = File.cwd!()
+    File.cd!(root)
+
+    try do
+      fun.()
+    after
+      File.cd!(original_cwd)
+    end
+  end
+
   defp collect_shell do
     collect_shell([])
   end
@@ -83,7 +116,10 @@ defmodule AshScylla.ExtensionCallbacksTest do
 
   describe "setup/1" do
     test "creates keyspace best-effort then runs migrations" do
-      assert Extension.setup([]) == :ok
+      with_migration_file(fn ->
+        assert Extension.setup([]) == :ok
+      end)
+
       messages = collect_shell()
 
       assert {:info, "Setting up AshScylla..."} in messages
@@ -111,7 +147,10 @@ defmodule AshScylla.ExtensionCallbacksTest do
 
   describe "migrate/1" do
     test "auto-creates keyspace and reports per-statement failures against unreachable nodes" do
-      assert Extension.migrate([]) == :ok
+      with_migration_file(fn ->
+        assert Extension.migrate([]) == :ok
+      end)
+
       messages = collect_shell()
 
       assert {:info, "  Ensuring keyspace ash_scylla_dev exists..."} in messages
@@ -119,7 +158,10 @@ defmodule AshScylla.ExtensionCallbacksTest do
     end
 
     test "dry-run lists statements without executing them" do
-      assert Extension.migrate(["--dry-run"]) == :ok
+      with_migration_file(fn ->
+        assert Extension.migrate(["--dry-run"]) == :ok
+      end)
+
       messages = collect_shell()
 
       assert {:info, "  [DRY RUN] Would create keyspace ash_scylla_dev"} in messages

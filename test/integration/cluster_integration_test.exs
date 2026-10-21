@@ -54,9 +54,13 @@ defmodule AshScylla.ClusterIntegrationTest do
   alias AshScylla.DataLayer.QueryBuilder
   alias AshScylla.ScyllaContainer, warn: false
   alias AshScylla.TestRepo
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   @keyspace "ash_scylla_cluster_test"
   @replication_factor 1
 
@@ -465,56 +469,44 @@ defmodule AshScylla.ClusterIntegrationTest do
 
   describe "cluster connectivity" do
     test "keyspace exists with correct replication", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        result =
-          xq(
-            conn,
-            "SELECT replication FROM system_schema.keyspaces WHERE keyspace_name = ?",
-            [@keyspace]
-          )
+      result =
+        xq(
+          conn,
+          "SELECT replication FROM system_schema.keyspaces WHERE keyspace_name = ?",
+          [@keyspace]
+        )
 
-        assert result.num_rows == 1
-        [%{"replication" => replication}] = result.rows
+      assert result.num_rows == 1
+      [%{"replication" => replication}] = result.rows
 
-        assert replication["class"] in [
-                 "NetworkTopologyStrategy",
-                 "org.apache.cassandra.locator.NetworkTopologyStrategy"
-               ]
+      assert replication["class"] in [
+               "NetworkTopologyStrategy",
+               "org.apache.cassandra.locator.NetworkTopologyStrategy"
+             ]
 
-        # When using the 'replication_factor' shorthand in NetworkTopologyStrategy,
-        # Scylla expands it to the actual datacenter name (e.g., 'datacenter1').
-        # Check both the shorthand key and the expanded per-datacenter form.
-        rf = replication["replication_factor"] || replication["datacenter1"]
-        assert rf == to_string(@replication_factor)
-      end
+      # When using the 'replication_factor' shorthand in NetworkTopologyStrategy,
+      # Scylla expands it to the actual datacenter name (e.g., 'datacenter1').
+      # Check both the shorthand key and the expanded per-datacenter form.
+      rf = replication["replication_factor"] || replication["datacenter1"]
+      assert rf == to_string(@replication_factor)
     end
 
     test "tables exist in cluster keyspace", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        result =
-          xq(
-            conn,
-            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?",
-            [@keyspace]
-          )
+      result =
+        xq(
+          conn,
+          "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?",
+          [@keyspace]
+        )
 
-        tables = MapSet.new(result.rows, &Map.fetch!(&1, "table_name"))
-        assert "users" in tables
-        assert "events" in tables
-      end
+      tables = MapSet.new(result.rows, &Map.fetch!(&1, "table_name"))
+      assert "users" in tables
+      assert "events" in tables
     end
 
     test "system.local returns data", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        result = xq(conn, "SELECT now() FROM system.local")
-        assert result.num_rows == 1
-      end
+      result = xq(conn, "SELECT now() FROM system.local")
+      assert result.num_rows == 1
     end
   end
 
@@ -522,92 +514,80 @@ defmodule AshScylla.ClusterIntegrationTest do
 
   describe "CRUD operations against cluster" do
     test "insert and read from cluster", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name, email, age, status) VALUES (?, ?, ?, ?, ?)",
+        [id, "Cluster User", "cluster@test.com", 30, "active"]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name, email, age, status) VALUES (?, ?, ?, ?, ?)",
-          [id, "Cluster User", "cluster@test.com", 30, "active"]
+          "SELECT * FROM #{@keyspace}.users WHERE id = ?",
+          [id]
         )
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.users WHERE id = ?",
-            [id]
-          )
+      assert result.num_rows == 1,
+             "Expected 1 row, got #{result.num_rows}. Rows: #{inspect(result.rows)}"
 
-        assert result.num_rows == 1,
-               "Expected 1 row, got #{result.num_rows}. Rows: #{inspect(result.rows)}"
+      [row] = result.rows
 
-        [row] = result.rows
+      assert row["name"] == "Cluster User",
+             "Expected name='Cluster User', got #{inspect(row["name"])}. Row: #{inspect(row)}"
 
-        assert row["name"] == "Cluster User",
-               "Expected name='Cluster User', got #{inspect(row["name"])}. Row: #{inspect(row)}"
-
-        assert row["email"] == "cluster@test.com",
-               "Expected email='cluster@test.com', got #{inspect(row["email"])}"
-      end
+      assert row["email"] == "cluster@test.com",
+             "Expected email='cluster@test.com', got #{inspect(row["email"])}"
     end
 
     test "update record in cluster", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name, status) VALUES (?, ?, ?)",
+        [id, "Original", "active"]
+      )
+
+      xq(
+        conn,
+        "UPDATE #{@keyspace}.users SET name = ?, status = ? WHERE id = ?",
+        ["Updated", "inactive", id]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name, status) VALUES (?, ?, ?)",
-          [id, "Original", "active"]
+          "SELECT name, status FROM #{@keyspace}.users WHERE id = ?",
+          [id]
         )
 
-        xq(
-          conn,
-          "UPDATE #{@keyspace}.users SET name = ?, status = ? WHERE id = ?",
-          ["Updated", "inactive", id]
-        )
-
-        result =
-          xq(
-            conn,
-            "SELECT name, status FROM #{@keyspace}.users WHERE id = ?",
-            [id]
-          )
-
-        assert result.num_rows == 1
-        [row] = result.rows
-        assert row["name"] == "Updated"
-        assert row["status"] == "inactive"
-      end
+      assert result.num_rows == 1
+      [row] = result.rows
+      assert row["name"] == "Updated"
+      assert row["status"] == "inactive"
     end
 
     test "delete record from cluster", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name) VALUES (?, ?)",
+        [id, "To Delete"]
+      )
+
+      xq(conn, "DELETE FROM #{@keyspace}.users WHERE id = ?", [id])
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name) VALUES (?, ?)",
-          [id, "To Delete"]
+          "SELECT * FROM #{@keyspace}.users WHERE id = ?",
+          [id]
         )
 
-        xq(conn, "DELETE FROM #{@keyspace}.users WHERE id = ?", [id])
-
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.users WHERE id = ?",
-            [id]
-          )
-
-        assert result.num_rows == 0
-      end
+      assert result.num_rows == 0
     end
   end
 
@@ -615,58 +595,50 @@ defmodule AshScylla.ClusterIntegrationTest do
 
   describe "secondary index queries against cluster" do
     test "query by secondary index on email", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
-        email = "idx_test_#{id}@example.com"
+      id = uid()
+      email = "idx_test_#{id}@example.com"
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name, email, status) VALUES (?, ?, ?, ?)",
+        [id, "Indexed User", email, "active"]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name, email, status) VALUES (?, ?, ?, ?)",
-          [id, "Indexed User", email, "active"]
+          "SELECT * FROM #{@keyspace}.users WHERE email = ?",
+          [email]
         )
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.users WHERE email = ?",
-            [email]
-          )
+      assert result.num_rows >= 1
 
-        assert result.num_rows >= 1
-
-        assert Enum.any?(result.rows, fn row ->
-                 String.downcase(row["id"]) == String.downcase(id)
-               end)
-      end
+      assert Enum.any?(result.rows, fn row ->
+               String.downcase(row["id"]) == String.downcase(id)
+             end)
     end
 
     test "query by secondary index on status", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name, status) VALUES (?, ?, ?)",
+        [id, "Status User", "pending"]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name, status) VALUES (?, ?, ?)",
-          [id, "Status User", "pending"]
+          "SELECT * FROM #{@keyspace}.users WHERE status = ?",
+          ["pending"]
         )
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.users WHERE status = ?",
-            ["pending"]
-          )
+      assert result.num_rows >= 1
 
-        assert result.num_rows >= 1
-
-        assert Enum.any?(result.rows, fn row ->
-                 String.downcase(row["id"]) == String.downcase(id)
-               end)
-      end
+      assert Enum.any?(result.rows, fn row ->
+               String.downcase(row["id"]) == String.downcase(id)
+             end)
     end
   end
 
@@ -674,32 +646,28 @@ defmodule AshScylla.ClusterIntegrationTest do
 
   describe "clustering key queries against cluster" do
     test "insert and query events with clustering order", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        user_id = uid()
-        event_type = "click_#{String.slice(user_id, 0, 8)}"
+      user_id = uid()
+      event_type = "click_#{String.slice(user_id, 0, 8)}"
 
-        insert_query =
-          "INSERT INTO #{@keyspace}.events (user_id, event_type, event_id, payload) VALUES (?, ?, ?, ?)"
+      insert_query =
+        "INSERT INTO #{@keyspace}.events (user_id, event_type, event_id, payload) VALUES (?, ?, ?, ?)"
 
-        insert_event = fn i ->
-          ts = DateTime.utc_now() |> DateTime.to_unix(:microsecond)
-          event_id = timeuuid_from_microsecond(ts, i)
-          xq(conn, insert_query, [user_id, event_type, event_id, "event-#{i}"])
-        end
-
-        Enum.each(1..5, insert_event)
-
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.events WHERE user_id = ? AND event_type = ? LIMIT 3",
-            [user_id, event_type]
-          )
-
-        assert result.num_rows == 3
+      insert_event = fn i ->
+        ts = DateTime.utc_now() |> DateTime.to_unix(:microsecond)
+        event_id = timeuuid_from_microsecond(ts, i)
+        xq(conn, insert_query, [user_id, event_type, event_id, "event-#{i}"])
       end
+
+      Enum.each(1..5, insert_event)
+
+      result =
+        xq(
+          conn,
+          "SELECT * FROM #{@keyspace}.events WHERE user_id = ? AND event_type = ? LIMIT 3",
+          [user_id, event_type]
+        )
+
+      assert result.num_rows == 3
     end
   end
 
@@ -707,83 +675,75 @@ defmodule AshScylla.ClusterIntegrationTest do
 
   describe "DataLayer query building against cluster" do
     test "build_optimized_query produces valid CQL for cluster", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
-        xq(
-          conn,
-          "INSERT INTO #{@keyspace}.users (id, name, email, status, age) VALUES (?, ?, ?, ?, ?)",
-          [id, "DL Cluster", "dl@cluster.com", "active", 25]
-        )
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name, email, status, age) VALUES (?, ?, ?, ?, ?)",
+        [id, "DL Cluster", "dl@cluster.com", "active", 25]
+      )
 
-        query = %AshScylla.Query{
-          resource: nil,
-          repo: TestRepo,
-          table: "#{@keyspace}.users",
-          filters: [
-            %{operator: :eq, left: %{name: :status}, right: %{value: "active"}}
-          ],
-          sorts: [],
-          limit: 10,
-          select: [:id, :name, :email],
-          tenant: nil,
-          distinct: nil,
-          keyset: nil,
-          aggregates: [],
-          group_by: nil
-        }
+      query = %AshScylla.Query{
+        resource: nil,
+        repo: TestRepo,
+        table: "#{@keyspace}.users",
+        filters: [
+          %{operator: :eq, left: %{name: :status}, right: %{value: "active"}}
+        ],
+        sorts: [],
+        limit: 10,
+        select: [:id, :name, :email],
+        tenant: nil,
+        distinct: nil,
+        keyset: nil,
+        aggregates: [],
+        group_by: nil
+      }
 
-        {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
+      {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
 
-        assert cql =~ "SELECT id, name, email FROM #{@keyspace}.users"
-        assert cql =~ "WHERE"
-        assert cql =~ "LIMIT ?"
-        assert "active" in params
-        assert {"int", 10} in params
+      assert cql =~ "SELECT id, name, email FROM #{@keyspace}.users"
+      assert cql =~ "WHERE"
+      assert cql =~ "LIMIT ?"
+      assert "active" in params
+      assert {"int", 10} in params
 
-        result = xq(conn, cql, params)
-        assert result.num_rows >= 1
-      end
+      result = xq(conn, cql, params)
+      assert result.num_rows >= 1
     end
 
     test "build_optimized_query with IN operator against cluster", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        ids = Enum.map(1..3, fn _ -> uid() end)
+      ids = Enum.map(1..3, fn _ -> uid() end)
 
-        Enum.each(ids, fn id ->
-          xq(
-            conn,
-            "INSERT INTO #{@keyspace}.users (id, name) VALUES (?, ?)",
-            [id, "IN Test"]
-          )
-        end)
+      Enum.each(ids, fn id ->
+        xq(
+          conn,
+          "INSERT INTO #{@keyspace}.users (id, name) VALUES (?, ?)",
+          [id, "IN Test"]
+        )
+      end)
 
-        query = %AshScylla.Query{
-          resource: nil,
-          repo: TestRepo,
-          table: "#{@keyspace}.users",
-          filters: [%{operator: :in, left: %{name: :id}, right: %{value: ids}}],
-          sorts: [],
-          limit: nil,
-          select: nil,
-          tenant: nil,
-          distinct: nil,
-          keyset: nil,
-          aggregates: [],
-          group_by: nil
-        }
+      query = %AshScylla.Query{
+        resource: nil,
+        repo: TestRepo,
+        table: "#{@keyspace}.users",
+        filters: [%{operator: :in, left: %{name: :id}, right: %{value: ids}}],
+        sorts: [],
+        limit: nil,
+        select: nil,
+        tenant: nil,
+        distinct: nil,
+        keyset: nil,
+        aggregates: [],
+        group_by: nil
+      }
 
-        {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
-        assert cql =~ "IN"
-        assert length(params) == 3
+      {:ok, {cql, params}} = QueryBuilder.build_optimized_query(query)
+      assert cql =~ "IN"
+      assert length(params) == 3
 
-        result = xq(conn, cql, params)
-        assert result.num_rows == 3
-      end
+      result = xq(conn, cql, params)
+      assert result.num_rows == 3
     end
   end
 
@@ -901,49 +861,41 @@ defmodule AshScylla.ClusterIntegrationTest do
 
   describe "consistency levels against cluster" do
     test "write and read with default consistency", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name, status) VALUES (?, ?, ?)",
+        [id, "Quorum User", "active"]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name, status) VALUES (?, ?, ?)",
-          [id, "Quorum User", "active"]
+          "SELECT * FROM #{@keyspace}.users WHERE id = ?",
+          [id]
         )
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.users WHERE id = ?",
-            [id]
-          )
-
-        assert result.num_rows == 1
-      end
+      assert result.num_rows == 1
     end
 
     test "write and read with LOCAL_QUORUM consistency", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        id = uid()
+      id = uid()
 
+      xq(
+        conn,
+        "INSERT INTO #{@keyspace}.users (id, name) VALUES (?, ?)",
+        [id, "Local Quorum"]
+      )
+
+      result =
         xq(
           conn,
-          "INSERT INTO #{@keyspace}.users (id, name) VALUES (?, ?)",
-          [id, "Local Quorum"]
+          "SELECT * FROM #{@keyspace}.users WHERE id = ?",
+          [id]
         )
 
-        result =
-          xq(
-            conn,
-            "SELECT * FROM #{@keyspace}.users WHERE id = ?",
-            [id]
-          )
-
-        assert result.num_rows == 1
-      end
+      assert result.num_rows == 1
     end
   end
 

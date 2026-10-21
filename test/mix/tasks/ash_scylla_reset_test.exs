@@ -5,6 +5,11 @@ defmodule Mix.Tasks.AshScylla.ResetTest do
   These tests do not require a running ScyllaDB instance. They verify the task
   module is callable, argument parsing works, and that `--dry-run` short-circuits
   before touching the database.
+
+  Every invocation uses `--dry-run`: without it the task *drops and recreates*
+  the repository's keyspace, which is destructive to the shared test keyspace
+  and takes up to a minute waiting for the drop to finish. The destructive
+  behaviour itself is covered by `test/integration/reset_integration_test.exs`.
   """
 
   use ExUnit.Case, async: true
@@ -33,7 +38,7 @@ defmodule Mix.Tasks.AshScylla.ResetTest do
       output =
         try do
           capture_io(fn ->
-            Mix.Tasks.AshScylla.Reset.run(["--repo", "AshScylla.TestRepo"])
+            Mix.Tasks.AshScylla.Reset.run(["--repo", "AshScylla.TestRepo", "--dry-run"])
           end)
         rescue
           _ -> ""
@@ -50,7 +55,8 @@ defmodule Mix.Tasks.AshScylla.ResetTest do
               "--repo",
               "AshScylla.TestRepo",
               "--keyspace",
-              "custom_ks"
+              "custom_ks",
+              "--dry-run"
             ])
           end)
         rescue
@@ -68,7 +74,8 @@ defmodule Mix.Tasks.AshScylla.ResetTest do
               "--repo",
               "AshScylla.TestRepo",
               "--nodes",
-              "127.0.0.1:9042"
+              "127.0.0.1:9042",
+              "--dry-run"
             ])
           end)
         rescue

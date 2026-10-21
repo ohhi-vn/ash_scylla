@@ -152,6 +152,28 @@ defmodule AshScylla.Error.ScyllaError do
   Creates a ScyllaError from a generic error.
   """
   @spec from_error(term()) :: t()
+  def from_error(:not_connected) do
+    %ScyllaError{
+      type: :connection_error,
+      reason: :not_connected,
+      message: "No connection to ScyllaDB: the connection is not established.",
+      suggestion:
+        "Check that the repository's connection is running, and that the nodes it " <>
+          "points at are reachable.",
+      original_error: :not_connected
+    }
+  end
+
+  def from_error(:timeout) do
+    %ScyllaError{
+      type: :timeout,
+      reason: :timeout,
+      message: "Query timeout: the statement did not complete within the configured timeout.",
+      suggestion: timeout_suggestion(),
+      original_error: :timeout
+    }
+  end
+
   def from_error(error) do
     %ScyllaError{
       type: :generic_error,

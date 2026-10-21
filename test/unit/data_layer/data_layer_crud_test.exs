@@ -54,9 +54,9 @@ defmodule AshScylla.DataLayer.CrudTest do
 
     defp write_result("BEGIN BATCH" <> _), do: {:ok, %Xandra.Void{}}
 
-    defp write_result("UPDATE test_ks.crud_items SET" <> _), do: {:ok, %Xandra.Page{content: []}}
+    defp write_result("UPDATE test_ks.crud_items" <> _), do: {:ok, %Xandra.Page{content: []}}
 
-    defp write_result("UPDATE test_ks.lwt_items SET" <> _), do: {:ok, %Xandra.Page{content: []}}
+    defp write_result("UPDATE test_ks.lwt_items" <> _), do: {:ok, %Xandra.Page{content: []}}
 
     defp write_result("DELETE FROM test_ks.crud_items WHERE id = ?"),
       do: {:ok, %Xandra.Page{content: []}}
@@ -280,7 +280,7 @@ defmodule AshScylla.DataLayer.CrudTest do
       id_bin = uuid_bin(record_id)
 
       # fetch-by-PK (params are the 16-byte binary UUID)
-      assert_receive {:ash_scylla_query, fetch_query, [^id_bin], []}
+      assert_receive {:ash_scylla_query, fetch_query, [^id_bin], _opts}
       assert fetch_query == "SELECT * FROM test_ks.crud_items WHERE id = ? LIMIT 1"
     end
 
@@ -291,7 +291,7 @@ defmodule AshScylla.DataLayer.CrudTest do
       assert %ScyllaError{type: :connection_timeout} = error
 
       assert_receive {:ash_scylla_query, "SELECT * FROM test_ks.crud_items WHERE id = ? LIMIT 1",
-                      ["bad-fetch"], []}
+                      ["bad-fetch"], _opts}
     end
   end
 
@@ -310,14 +310,15 @@ defmodule AshScylla.DataLayer.CrudTest do
       assert record.name == "Ada"
 
       assert_receive {:ash_scylla_query, update_query, _update_params, opts}
-      assert update_query =~ "UPDATE test_ks.crud_items SET"
+      assert update_query =~ "UPDATE test_ks.crud_items"
+      assert update_query =~ "SET"
       assert update_query =~ "WHERE id = ?"
       assert opts[:consistency] == :one
 
       id_bin = uuid_bin(id)
 
       assert_receive {:ash_scylla_query, "SELECT * FROM test_ks.crud_items WHERE id = ? LIMIT 1",
-                      [^id_bin], []}
+                      [^id_bin], _opts}
     end
   end
 
@@ -374,11 +375,12 @@ defmodule AshScylla.DataLayer.CrudTest do
       assert opts[:consistency] == :one
 
       assert_receive {:ash_scylla_query, update_query, _update_params, _opts}
-      assert update_query =~ "UPDATE test_ks.lwt_items SET"
+      assert update_query =~ "UPDATE test_ks.lwt_items"
+      assert update_query =~ "SET"
       assert update_query =~ "WHERE id = ?"
 
       assert_receive {:ash_scylla_query, "SELECT * FROM test_ks.lwt_items WHERE id = ? LIMIT 1",
-                      [^id_bin], []}
+                      [^id_bin], _opts}
     end
 
     test "returns the record when LWT insert succeeds" do
@@ -575,9 +577,13 @@ defmodule AshScylla.DataLayer.CrudTest do
   # ===========================================================================
 
   describe "distinct/3" do
-    test "stores partition-key distinct columns in select" do
+    test "stores partition-key distinct columns in their own field" do
       assert {:ok, query} = DataLayer.distinct(base_query(), [:id], Resource)
-      assert query.select == [:id]
+      assert query.distinct == [:id]
+
+      # The statement is a `SELECT DISTINCT`, not a plain `SELECT`.
+      {:ok, {cql, _params}} = AshScylla.DataLayer.QueryBuilder.build_optimized_query(query)
+      assert cql =~ "SELECT DISTINCT id"
     end
   end
 

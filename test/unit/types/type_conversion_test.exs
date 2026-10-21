@@ -9,7 +9,6 @@ defmodule AshScylla.TypeConversionTest do
   """
 
   use ExUnit.Case, async: true
-  @moduletag :integration
 
   alias AshScylla.Connection
   alias AshScylla.DataLayer

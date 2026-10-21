@@ -423,16 +423,6 @@ defmodule AshScylla.FilterValidatorVerifierTest do
   end
 
   # ---------------------------------------------------------------------------
-  # validate_relationship_filters/2
-  # ---------------------------------------------------------------------------
-
-  describe "validate_relationship_filters/2" do
-    test "accepts empty relationship filters" do
-      assert FilterValidator.validate_relationship_filters(SimplePkResource, []) == :ok
-    end
-  end
-
-  # ---------------------------------------------------------------------------
   # validate_exists_filters/2
   # ---------------------------------------------------------------------------
 

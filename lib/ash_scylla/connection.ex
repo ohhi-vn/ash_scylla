@@ -327,19 +327,31 @@ defmodule AshScylla.Connection do
   follow `paging_state` themselves. `query_all/4` follows every page and
   returns the accumulated rows as a plain map:
 
-      {:ok, %{rows: rows}} | {:error, reason}
+      {:ok, %{rows: rows, columns: columns}} | {:error, reason}
+
+  `:columns` carries the column metadata of the first page, so a caller that
+  needs to map positional row values onto column names does not have to issue
+  a second query for it.
 
   Intended for bounded reads that must observe complete result sets, such as
-  inverted-index posting-list lookups.
+  inverted-index posting-list lookups and the Ash read path.
+
+  ## Options
+
+  - `:max_rows` — stop draining once this many rows have been collected. The
+    remaining pages are not requested, so a read with a `LIMIT` does not
+    pull the whole partition over the wire.
   """
   @spec query_all(t() | module(), String.t(), list(), keyword()) ::
-          {:ok, %{rows: list()}} | {:error, term()}
+          {:ok, %{rows: list(), columns: list() | nil}} | {:error, term()}
   def query_all(conn_or_name, cql, params, opts \\ [])
 
   def query_all(%__MODULE__{} = conn_struct, cql, params, opts) do
+    {max_rows, opts} = Keyword.pop(opts, :max_rows)
+
     case query(conn_struct, cql, params, opts) do
-      {:ok, %Xandra.Page{content: content, paging_state: nil}} ->
-        {:ok, %{rows: List.wrap(content)}}
+      {:ok, %Xandra.Page{content: content, paging_state: nil, columns: columns}} ->
+        {:ok, %{rows: List.wrap(content), columns: columns}}
 
       {:ok, %Xandra.Page{} = page} ->
         drain_pages(
@@ -348,8 +360,12 @@ defmodule AshScylla.Connection do
           cql,
           simple_query_params(cql, params),
           opts,
-          List.wrap(page.content),
-          page.paging_state
+          %{
+            rows_acc: List.wrap(page.content),
+            paging_state: page.paging_state,
+            columns: page.columns,
+            max_rows: max_rows
+          }
         )
 
       {:error, _} = error ->
@@ -363,38 +379,65 @@ defmodule AshScylla.Connection do
         {:error, :not_connected}
 
       %__MODULE__{} = conn ->
-        ensure_keyspace!(conn, name)
-        updated_conn = get_conn(name) || conn
-        opts = put_connection_keyspace(opts, updated_conn.keyspace)
+        # The keyspace handling mirrors `query/4`: a statement issued for a
+        # keyspace other than the connection's own is bound to that keyspace
+        # first, so the two paths cannot disagree about which keyspace a
+        # statement runs against.
+        request_keyspace = Keyword.get(opts, :keyspace)
 
-        query_all(updated_conn, cql, params, opts)
+        case request_keyspace do
+          keyspace when is_binary(keyspace) and keyspace != conn.keyspace ->
+            case GenServer.call(name, {:set_keyspace, keyspace}, 5_000) do
+              {:ok, :set} -> query_all(name, cql, params, Keyword.delete(opts, :keyspace))
+              {:error, reason} -> {:error, reason}
+            end
+
+          _ ->
+            ensure_keyspace!(conn, name)
+            updated_conn = get_conn(name) || conn
+            opts = put_connection_keyspace(opts, updated_conn.keyspace)
+
+            query_all(updated_conn, cql, params, opts)
+        end
     end
   end
 
   # Accumulates rows in reverse so each page is prepended in O(1) and the
   # final result is reversed once, instead of `acc ++ page` per page (quadratic).
-  defp drain_pages(conn, cluster?, cql, params, opts, rows_acc, paging_state) do
-    execute_opts = Keyword.put(opts, :paging_state, paging_state)
+  defp drain_pages(conn, cluster?, cql, params, opts, acc) do
+    %{rows_acc: rows_acc, paging_state: paging_state, columns: columns, max_rows: max_rows} = acc
 
-    case execute_module(cluster?).execute(conn, cql, params, execute_opts) do
-      {:ok, %Xandra.Page{content: content, paging_state: nil}} ->
-        {:ok, %{rows: Enum.reverse(rows_acc, List.wrap(content))}}
+    if reached_max_rows?(rows_acc, max_rows) do
+      {:ok, %{rows: Enum.reverse(rows_acc), columns: columns}}
+    else
+      execute_opts = Keyword.put(opts, :paging_state, paging_state)
 
-      {:ok, %Xandra.Page{content: content, paging_state: next}} ->
-        drain_pages(
-          conn,
-          cluster?,
-          cql,
-          params,
-          opts,
-          Enum.reverse(List.wrap(content), rows_acc),
-          next
-        )
+      case execute_module(cluster?).execute(conn, cql, params, execute_opts) do
+        {:ok, %Xandra.Page{content: content, paging_state: nil}} ->
+          {:ok, %{rows: Enum.reverse(rows_acc, List.wrap(content)), columns: columns}}
 
-      {:error, _} = error ->
-        error
+        {:ok, %Xandra.Page{content: content, paging_state: next}} ->
+          drain_pages(
+            conn,
+            cluster?,
+            cql,
+            params,
+            opts,
+            %{
+              acc
+              | rows_acc: Enum.reverse(List.wrap(content), rows_acc),
+                paging_state: next
+            }
+          )
+
+        {:error, _} = error ->
+          error
+      end
     end
   end
+
+  defp reached_max_rows?(_rows_acc, nil), do: false
+  defp reached_max_rows?(rows_acc, max_rows), do: length(rows_acc) >= max_rows
 
   @doc "Executes a simple or prepared query, raising on error."
   @spec query!(t() | module(), String.t(), list(), keyword()) :: term() | no_return()

@@ -7,10 +7,13 @@ defmodule AshScylla.TtlExpirationIntegrationTest do
   """
   use ExUnit.Case, async: false
 
-  require Logger
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defp direct_connect?, do: System.get_env("SCYLLA_DIRECT") not in [nil, ""]
   defp direct_host, do: System.get_env("SCYLLA_HOST") || "127.0.0.1"
 
@@ -48,7 +51,15 @@ defmodule AshScylla.TtlExpirationIntegrationTest do
 
     case Xandra.start_link(nodes: ["#{host}:#{port}"]) do
       {:ok, conn} ->
-        case Xandra.execute(conn, "USE ash_scylla_test") do
+        # The keyspace is created here rather than relied upon: this test file
+        # owns `ash_scylla_ttl_test`, and `USE` fails when the keyspace does
+        # not exist yet.
+        Xandra.execute(
+          conn,
+          "CREATE KEYSPACE IF NOT EXISTS ash_scylla_ttl_test WITH REPLICATION = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}"
+        )
+
+        case Xandra.execute(conn, "USE ash_scylla_ttl_test") do
           {:ok, _} -> {:ok, conn}
           {:error, _} -> {:error, :keyspace_not_found}
         end
@@ -64,7 +75,7 @@ defmodule AshScylla.TtlExpirationIntegrationTest do
         {:ok, conn} ->
           # Ensure the users table exists for the TTL tests.
           Xandra.execute(conn, """
-            CREATE TABLE IF NOT EXISTS ash_scylla_test.users (
+            CREATE TABLE IF NOT EXISTS ash_scylla_ttl_test.users (
               id UUID PRIMARY KEY,
               name TEXT
             )
@@ -80,7 +91,7 @@ defmodule AshScylla.TtlExpirationIntegrationTest do
     end
   end
 
-  defp xq(conn, query, params \\ []) do
+  defp xq(conn, query, params) do
     if is_nil(conn), do: nil
 
     encoded = Enum.map(params, &encode_param/1)
@@ -103,99 +114,79 @@ defmodule AshScylla.TtlExpirationIntegrationTest do
 
   describe "TTL expiration" do
     test "record with short TTL expires after timeout", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        if is_nil(conn), do: :ok
-        id = uid()
+      id = uid()
 
-        # Insert with 2-second TTL
-        xq(conn, "INSERT INTO ash_scylla_test.users (id, name) VALUES (?, ?) USING TTL 2", [
-          id,
-          "Temporary"
-        ])
+      # Insert with 2-second TTL
+      xq(conn, "INSERT INTO ash_scylla_ttl_test.users (id, name) VALUES (?, ?) USING TTL 2", [
+        id,
+        "Temporary"
+      ])
 
-        # Record should exist immediately
-        result = xq(conn, "SELECT * FROM ash_scylla_test.users WHERE id = ?", [id])
-        assert result.num_rows == 1
+      # Record should exist immediately
+      result = xq(conn, "SELECT * FROM ash_scylla_ttl_test.users WHERE id = ?", [id])
+      assert result.num_rows == 1
 
-        # Wait for expiration
-        Process.sleep(3_000)
+      # Wait for expiration
+      Process.sleep(3_000)
 
-        # Record should be gone
-        result = xq(conn, "SELECT * FROM ash_scylla_test.users WHERE id = ?", [id])
-        assert result.num_rows == 0
-      end
+      # Record should be gone
+      result = xq(conn, "SELECT * FROM ash_scylla_ttl_test.users WHERE id = ?", [id])
+      assert result.num_rows == 0
     end
 
     test "record with long TTL persists", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        if is_nil(conn), do: :ok
-        id = uid()
+      id = uid()
 
-        # Insert with 1-hour TTL
-        xq(conn, "INSERT INTO ash_scylla_test.users (id, name) VALUES (?, ?) USING TTL 3600", [
-          id,
-          "Persistent"
-        ])
+      # Insert with 1-hour TTL
+      xq(conn, "INSERT INTO ash_scylla_ttl_test.users (id, name) VALUES (?, ?) USING TTL 3600", [
+        id,
+        "Persistent"
+      ])
 
-        result = xq(conn, "SELECT * FROM ash_scylla_test.users WHERE id = ?", [id])
-        assert result.num_rows == 1
-      end
+      result = xq(conn, "SELECT * FROM ash_scylla_ttl_test.users WHERE id = ?", [id])
+      assert result.num_rows == 1
     end
 
     test "TTL column value decreases over time", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        if is_nil(conn), do: :ok
-        id = uid()
+      id = uid()
 
-        xq(conn, "INSERT INTO ash_scylla_test.users (id, name) VALUES (?, ?) USING TTL 10", [
-          id,
-          "TTL Check"
-        ])
+      xq(conn, "INSERT INTO ash_scylla_ttl_test.users (id, name) VALUES (?, ?) USING TTL 10", [
+        id,
+        "TTL Check"
+      ])
 
-        # Check TTL value immediately — should be close to 10
-        result = xq(conn, "SELECT TTL(name) FROM ash_scylla_test.users WHERE id = ?", [id])
-        assert result.num_rows == 1
+      # Check TTL value immediately — should be close to 10
+      result = xq(conn, "SELECT TTL(name) FROM ash_scylla_ttl_test.users WHERE id = ?", [id])
+      assert result.num_rows == 1
 
-        # Wait a bit and check TTL decreased
-        Process.sleep(2_000)
+      # Wait a bit and check TTL decreased
+      Process.sleep(2_000)
 
-        result = xq(conn, "SELECT TTL(name) FROM ash_scylla_test.users WHERE id = ?", [id])
-        assert result.num_rows == 1
-      end
+      result = xq(conn, "SELECT TTL(name) FROM ash_scylla_ttl_test.users WHERE id = ?", [id])
+      assert result.num_rows == 1
     end
 
     test "updated record can have new TTL", %{conn: conn} do
-      if is_nil(conn) do
-        Logger.warning("No ScyllaDB connection available — skipping test")
-      else
-        if is_nil(conn), do: :ok
-        id = uid()
+      id = uid()
 
-        # Insert with short TTL
-        xq(conn, "INSERT INTO ash_scylla_test.users (id, name) VALUES (?, ?) USING TTL 2", [
-          id,
-          "Short"
-        ])
+      # Insert with short TTL
+      xq(conn, "INSERT INTO ash_scylla_ttl_test.users (id, name) VALUES (?, ?) USING TTL 2", [
+        id,
+        "Short"
+      ])
 
-        # Update with longer TTL before expiration
-        xq(conn, "UPDATE ash_scylla_test.users USING TTL 3600 SET name = ? WHERE id = ?", [
-          "Extended",
-          id
-        ])
+      # Update with longer TTL before expiration
+      xq(conn, "UPDATE ash_scylla_ttl_test.users USING TTL 3600 SET name = ? WHERE id = ?", [
+        "Extended",
+        id
+      ])
 
-        # Wait past original TTL
-        Process.sleep(3_000)
+      # Wait past original TTL
+      Process.sleep(3_000)
 
-        # Record should still exist because of the updated TTL
-        result = xq(conn, "SELECT * FROM ash_scylla_test.users WHERE id = ?", [id])
-        assert result.num_rows == 1
-      end
+      # Record should still exist because of the updated TTL
+      result = xq(conn, "SELECT * FROM ash_scylla_ttl_test.users WHERE id = ?", [id])
+      assert result.num_rows == 1
     end
   end
 end

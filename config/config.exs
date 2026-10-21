@@ -18,8 +18,30 @@ config :ash, default_string_length_count: :codepoints
 # ============================================
 # Basic Development Configuration
 # ============================================
+#
+# The node the test suite connects to can be overridden, which is useful when
+# another project on the machine already runs a ScyllaDB on the default port —
+# two suites sharing one server interfere with each other.
+#
+#   SCYLLA_HOST / SCYLLA_PORT     a single node (the same variables the
+#                                 database-backed test files use)
+#   ASH_SCYLLA_TEST_NODES         a comma-separated list of "host:port"
+#
+test_nodes =
+  cond do
+    host = System.get_env("SCYLLA_HOST") ->
+      port = System.get_env("SCYLLA_PORT") || "9042"
+      ["#{host}:#{port}"]
+
+    nodes = System.get_env("ASH_SCYLLA_TEST_NODES") ->
+      nodes |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+
+    true ->
+      ["127.0.0.1:9042"]
+  end
+
 config :ash_scylla, AshScylla.TestRepo,
-  nodes: ["127.0.0.1:9042"],
+  nodes: test_nodes,
   keyspace: "ash_scylla_dev",
   connect_timeout: 5_000
 

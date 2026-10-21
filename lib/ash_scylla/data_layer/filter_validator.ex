@@ -39,6 +39,7 @@ defmodule AshScylla.DataLayer.FilterValidator do
 
   alias Ash.Resource.Info
   alias AshScylla.DataLayer.Dsl
+  alias AshScylla.DataLayer.QueryBuilder
 
   @doc """
   Validates that all filter columns on a resource are queryable.
@@ -97,6 +98,45 @@ defmodule AshScylla.DataLayer.FilterValidator do
   end
 
   @doc """
+  Validates that a *write's* filter only references primary key columns.
+
+  CQL only allows the primary key columns in the WHERE clause of an `UPDATE`
+  or a `DELETE`. A statement that filters on any other column is rejected by
+  the server with "Invalid where clause contains non PRIMARY KEY columns", so
+  the condition is checked here instead — where the error can say what to do
+  about it.
+
+  This is stricter than `validate_filters/2`, which allows secondary-indexed
+  columns: a read can use a secondary index, a write cannot.
+  """
+  @spec validate_write_filter(module(), list()) :: :ok | no_return()
+  def validate_write_filter(resource, filters) do
+    pk_columns = resource |> get_primary_key_columns() |> MapSet.new()
+
+    non_key_columns =
+      filters
+      |> QueryBuilder.get_filter_columns()
+      |> Enum.uniq()
+      |> Enum.reject(&MapSet.member?(pk_columns, &1))
+
+    case non_key_columns do
+      [] ->
+        :ok
+
+      cols ->
+        col_names = Enum.map_join(cols, ", ", &"#{&1}")
+        pk_names = Enum.map_join(MapSet.to_list(pk_columns), ", ", &"#{&1}")
+
+        raise AshScylla.Error,
+          message:
+            "A write cannot be filtered on column(s) [#{col_names}]: CQL only allows the " <>
+              "primary key columns [#{pk_names}] in the WHERE clause of an UPDATE or a DELETE. " <>
+              "Make the column part of the primary key, or apply the condition in the " <>
+              "application instead of in the changeset."
+    end
+  end
+
+  @doc """
   Validates aggregate filters for a resource.
 
   Ensures that aggregate queries reference valid columns and that
@@ -125,7 +165,9 @@ defmodule AshScylla.DataLayer.FilterValidator do
     allowed_columns = MapSet.new(pk_columns ++ indexed_columns)
 
     Enum.each(aggregates, fn aggregate ->
-      type = Map.get(aggregate, :type)
+      # `Ash.Query.Aggregate` carries the aggregate kind in `:kind`; plain
+      # maps may use `:type` for it.
+      type = Map.get(aggregate, :kind) || Map.get(aggregate, :type)
       field = Map.get(aggregate, :field)
       name = Map.get(aggregate, :name)
 
@@ -177,7 +219,6 @@ defmodule AshScylla.DataLayer.FilterValidator do
 
     Enum.each(calculations, fn calculation ->
       name = Map.get(calculation, :name)
-      expression = Map.get(calculation, :expression)
       module = Map.get(calculation, :module)
 
       # Validate module-based calculations
@@ -191,7 +232,7 @@ defmodule AshScylla.DataLayer.FilterValidator do
       end
 
       # Validate expression references valid attributes
-      if is_map(expression) do
+      if expression = calculation_expression(calculation) do
         expr_columns = extract_expression_columns(expression)
 
         invalid_columns =
@@ -218,89 +259,6 @@ defmodule AshScylla.DataLayer.FilterValidator do
 
     :ok
   end
-
-  @doc """
-  Validates relationship filters for a resource.
-
-  Ensures that relationship filters reference valid relationships
-  and that the relationship target columns are queryable.
-
-  ## Parameters
-
-  - `resource` - The Ash resource module
-  - `filters` - List of filter expressions that may reference relationships
-
-  ## Examples
-
-      FilterValidator.validate_relationship_filters(MyApp.Post, [%{path: [:author, :name], op: :eq, value: "Alice"}])
-      # => :ok if :author is a valid belongs_to relationship
-  """
-  @spec validate_relationship_filters(module(), list()) :: :ok | no_return()
-  def validate_relationship_filters(resource, filters) do
-    relationships = get_relationship_map(resource)
-
-    Enum.each(filters, fn filter ->
-      validate_relationship_filter(resource, relationships, filter)
-    end)
-
-    :ok
-  end
-
-  defp validate_relationship_filter(resource, relationships, filter) do
-    path = Map.get(filter, :path) || extract_filter_path(filter)
-
-    case path do
-      [rel_name | rest] when is_atom(rest) or is_list(rest) ->
-        rel_def = Map.get(relationships, rel_name)
-        assert_relationship_defined!(resource, relationships, rel_name, rel_def)
-        validate_target_columns(rel_name, rel_def, rest)
-
-      _ ->
-        :ok
-    end
-  end
-
-  defp assert_relationship_defined!(resource, relationships, rel_name, rel_def) do
-    if rel_def == nil do
-      rel_names = Enum.map_join(Map.keys(relationships), ", ", &"#{&1}")
-
-      raise AshScylla.Error,
-        message:
-          "Filter references relationship `:#{rel_name}` which is not defined on `#{inspect(resource)}`. " <>
-            "Available relationships are: [#{rel_names}]. " <>
-            "Add the relationship to your resource's relationships block."
-    end
-  end
-
-  # Validate the rest of the path against the target resource
-  defp validate_target_columns(rel_name, rel_def, rest) do
-    target = rel_def[:target] || rel_def["target"]
-
-    if target != nil and rest != [] and Code.ensure_loaded?(target) do
-      target_allowed =
-        target
-        |> queryable_target_columns()
-        |> MapSet.new()
-
-      validate_queryable_column(rel_name, rest, target, target_allowed)
-    end
-  end
-
-  defp queryable_target_columns(target) do
-    get_primary_key_columns(target) ++ get_indexed_columns(target)
-  end
-
-  defp validate_queryable_column(rel_name, [col], target, target_allowed) when is_atom(col) do
-    unless MapSet.member?(target_allowed, col) do
-      raise AshScylla.Error,
-        message:
-          "Relationship filter `:#{rel_name}.:#{col}` references a column that is not " <>
-            "queryable on the target resource `#{inspect(target)}`. " <>
-            "The column must be part of the primary key or have a secondary index."
-    end
-  end
-
-  defp validate_queryable_column(_rel_name, _rest, _target, _target_allowed), do: :ok
 
   @doc """
   Validates EXISTS filter expressions.
@@ -427,57 +385,6 @@ defmodule AshScylla.DataLayer.FilterValidator do
   end
 
   @doc """
-  Validates that filters do not contain cross-field OR expressions.
-
-  CQL does not support OR across different fields — the WHERE clause only
-  allows a flat list of AND-ed predicates.  This validator catches OR
-  expressions that cannot be rewritten to IN (i.e. OR on different columns
-  or with non-equality operators) and raises a clear error with workarounds.
-  """
-  @spec validate_or_filters(list()) :: :ok | no_return()
-  def validate_or_filters(filters) do
-    Enum.each(filters, &check_or_filter/1)
-    :ok
-  end
-
-  defp check_or_filter(%{op: :or, left: left, right: right}) do
-    # Check if this is a same-field OR with eq/== (rewritable to IN)
-    left_unwrapped = unwrap_expr(left)
-    right_unwrapped = unwrap_expr(right)
-
-    case {left_unwrapped, right_unwrapped} do
-      {%{left: %{name: name1}, operator: op1}, %{left: %{name: name2}, operator: op2}}
-      when name1 == name2 and name1 != nil and op1 in [:eq, :==] and op2 in [:eq, :==] ->
-        :ok
-
-      {%{left: %{name: name1}, op: op1}, %{left: %{name: name2}, op: op2}}
-      when name1 == name2 and name1 != nil and op1 in [:eq, :==] and op2 in [:eq, :==] ->
-        :ok
-
-      _ ->
-        raise AshScylla.Error,
-          message:
-            "CQL does not support OR across different fields or with non-equality operators. " <>
-              "Found: or(#{inspect(left_unwrapped)}, #{inspect(right_unwrapped)}). " <>
-              "Workarounds: (1) redesign the table with a canonical partition key, " <>
-              "(2) split into two queries and merge in application code, " <>
-              "or (3) rewrite same-field OR as IN."
-    end
-  end
-
-  defp check_or_filter(%{expression: expr}), do: check_or_filter(expr)
-
-  defp check_or_filter(%{left: left, right: right}) do
-    check_or_filter(left)
-    check_or_filter(right)
-  end
-
-  defp check_or_filter(_), do: :ok
-
-  defp unwrap_expr(%{expression: expr}), do: unwrap_expr(expr)
-  defp unwrap_expr(other), do: other
-
-  @doc """
   Comprehensive validation that runs all filter validators.
 
   This is the recommended entry point for validating all aspects
@@ -491,10 +398,8 @@ defmodule AshScylla.DataLayer.FilterValidator do
     - `:aggregates` - List of aggregate maps
     - `:calculations` - List of calculation maps
     - `:validate_base` - Whether to validate the base_filter (default: true)
-    - `:validate_relationships` - Whether to validate relationship filters (default: true)
     - `:validate_exists` - Whether to validate EXISTS filters (default: true)
     - `:validate_in` - Whether to validate IN filters (default: true)
-    - `:validate_or` - Whether to validate OR filters (default: true)
   """
   @spec validate_all(module(), list(), keyword()) :: :ok | no_return()
   def validate_all(resource, filters, opts \\ []) do
@@ -505,11 +410,6 @@ defmodule AshScylla.DataLayer.FilterValidator do
 
     # Validate standard filters
     validate_filters(resource, filters)
-
-    # Validate OR expressions (CQL limitation)
-    if Keyword.get(opts, :validate_or, true) do
-      validate_or_filters(filters)
-    end
 
     # Validate aggregate filters
     aggregates = Keyword.get(opts, :aggregates, [])
@@ -523,11 +423,6 @@ defmodule AshScylla.DataLayer.FilterValidator do
 
     if calculations != [] do
       validate_calculation_filters(resource, calculations)
-    end
-
-    # Validate relationship filters
-    if Keyword.get(opts, :validate_relationships, true) do
-      validate_relationship_filters(resource, filters)
     end
 
     # Validate EXISTS filters
@@ -582,17 +477,6 @@ defmodule AshScylla.DataLayer.FilterValidator do
     end
   end
 
-  @spec get_relationship_map(module()) :: map()
-  defp get_relationship_map(resource) do
-    if Info.resource?(resource) do
-      resource
-      |> Info.relationships()
-      |> Enum.into(%{}, fn rel -> {rel.name, Map.from_struct(rel)} end)
-    else
-      %{}
-    end
-  end
-
   @spec extract_all_filter_columns(list()) :: [atom()]
   defp extract_all_filter_columns(filters) do
     filters
@@ -602,6 +486,10 @@ defmodule AshScylla.DataLayer.FilterValidator do
   end
 
   @spec extract_columns_from_filter(term()) :: [atom()]
+  defp extract_columns_from_filter(%Ash.Query.Ref{attribute: %{name: name}}), do: [name]
+
+  defp extract_columns_from_filter(%Ash.Query.Ref{attribute: name}) when is_atom(name), do: [name]
+
   defp extract_columns_from_filter(%{expression: expr}), do: extract_all_filter_columns([expr])
 
   # Handle AND/OR composites - recurse into both sides
@@ -655,16 +543,36 @@ defmodule AshScylla.DataLayer.FilterValidator do
   defp extract_columns_from_filter(_), do: []
 
   @spec extract_expression_columns(term()) :: [atom()]
+  defp extract_expression_columns(%Ash.Query.Ref{attribute: attribute}) when is_atom(attribute),
+    do: [attribute]
+
+  # An Ash function call — `expr(string_length(name))` and friends — carries
+  # its operands in `:arguments`. This clause has to come before the `:name`
+  # one: a function struct has a `:name` of its own (the function's name),
+  # which is not a column.
+  defp extract_expression_columns(%{arguments: arguments}) when is_list(arguments),
+    do: Enum.flat_map(arguments, &extract_expression_columns/1)
+
   defp extract_expression_columns(%{name: name}) when is_atom(name), do: [name]
 
   defp extract_expression_columns(%{left: left, right: right}),
     do: extract_expression_columns(left) ++ extract_expression_columns(right)
 
   defp extract_expression_columns(%{expression: expr}), do: extract_expression_columns(expr)
+
   defp extract_expression_columns(_), do: []
 
-  @spec extract_filter_path(term()) :: list()
-  defp extract_filter_path(%{path: path}) when is_list(path), do: path
-  defp extract_filter_path(%{left: %{name: name}}) when is_atom(name), do: [name]
-  defp extract_filter_path(_), do: []
+  # The expression a calculation is built from.
+  #
+  # An expression calculation is declared with a module and an `:expr` option;
+  # a plain map may carry the expression directly.
+  defp calculation_expression(%{expression: expression}) when not is_nil(expression),
+    do: expression
+
+  defp calculation_expression(%{module: Ash.Resource.Calculation.Expression, opts: opts})
+       when is_list(opts) do
+    Keyword.get(opts, :expr)
+  end
+
+  defp calculation_expression(_), do: nil
 end

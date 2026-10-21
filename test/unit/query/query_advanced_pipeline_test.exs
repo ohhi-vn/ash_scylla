@@ -90,7 +90,7 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       }
 
       {:ok, {query, params}} = QueryBuilder.build_optimized_query(data_layer)
-      assert query =~ "SELECT COUNT(id) AS total FROM tenant_resource"
+      assert query =~ "SELECT status, COUNT(id) AS total FROM tenant_resource"
       assert query =~ "GROUP BY status"
       assert params == []
     end
@@ -110,7 +110,8 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       }
 
       {:ok, {query, _params}} = QueryBuilder.build_optimized_query(data_layer)
-      assert query =~ "COUNT(*) AS total"
+      assert query =~ "SELECT status, COUNT(*) AS total"
+      assert query =~ "GROUP BY status"
     end
 
     test "multiple aggregates with GROUP BY" do
@@ -173,7 +174,7 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       }
 
       {:ok, {query, params}} = QueryBuilder.build_optimized_query(data_layer)
-      assert query =~ "SELECT COUNT(*) AS total FROM tenant_resource"
+      assert query =~ "SELECT org_id, COUNT(*) AS total FROM tenant_resource"
       assert query =~ "WHERE status = ?"
       assert query =~ "GROUP BY org_id"
       assert query =~ "LIMIT ?"
@@ -213,8 +214,10 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
         limit: 20,
         select: nil,
         distinct: nil,
-        keyset: %{
-          partition_keys: [:id],
+        keyset: nil,
+        keyset_clause: %{
+          mode: :token,
+          columns: [:id],
           values: ["550e8400-e29b-41d4-a716-446655440000"],
           direction: :after
         },
@@ -237,8 +240,10 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
         limit: 10,
         select: nil,
         distinct: nil,
-        keyset: %{
-          partition_keys: [:org_id, :user_id],
+        keyset: nil,
+        keyset_clause: %{
+          mode: :token,
+          columns: [:org_id, :user_id],
           values: ["org-1", "user-1"],
           direction: :after
         },
@@ -260,8 +265,10 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
         limit: 10,
         select: nil,
         distinct: nil,
-        keyset: %{
-          partition_keys: [:id],
+        keyset: nil,
+        keyset_clause: %{
+          mode: :token,
+          columns: [:id],
           values: ["abc"],
           direction: :before
         },
@@ -282,7 +289,8 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
         limit: 10,
         select: nil,
         distinct: nil,
-        keyset: %{
+        keyset: nil,
+        keyset_clause: %{
           partition_keys: [:id],
           values: ["abc"]
         },
@@ -300,8 +308,7 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
   # ---------------------------------------------------------------------------
 
   describe "build_optimized_query with DISTINCT" do
-    test "distinct with nil select falls through to SELECT *" do
-      # When select is nil, distinct is not applied (catch-all clause returns *)
+    test "distinct with nil select produces SELECT DISTINCT" do
       data_layer = %AshScylla.Query{
         resource: TenantResource,
         table: "tenant_resource",
@@ -316,11 +323,10 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       }
 
       {:ok, {query, _params}} = QueryBuilder.build_optimized_query(data_layer)
-      assert query =~ "SELECT * FROM tenant_resource"
+      assert query =~ "SELECT DISTINCT status FROM tenant_resource"
     end
 
-    test "distinct with empty select list also falls through to SELECT *" do
-      # The distinct clause only matches when select is nil, not []
+    test "distinct with several columns produces SELECT DISTINCT over them" do
       data_layer = %AshScylla.Query{
         resource: TenantResource,
         table: "tenant_resource",
@@ -335,10 +341,10 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       }
 
       {:ok, {query, _params}} = QueryBuilder.build_optimized_query(data_layer)
-      assert query =~ "SELECT * FROM tenant_resource"
+      assert query =~ "SELECT DISTINCT status, org_id FROM tenant_resource"
     end
 
-    test "distinct with filters produces SELECT * (catch-all)" do
+    test "distinct with filters keeps the WHERE clause" do
       data_layer = %AshScylla.Query{
         resource: TenantResource,
         table: "tenant_resource",
@@ -355,7 +361,7 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       }
 
       {:ok, {query, params}} = QueryBuilder.build_optimized_query(data_layer)
-      assert query =~ "SELECT * FROM tenant_resource"
+      assert query =~ "SELECT DISTINCT email FROM tenant_resource"
       assert query =~ "WHERE status = ?"
       assert query =~ "LIMIT ?"
       assert length(params) == 2

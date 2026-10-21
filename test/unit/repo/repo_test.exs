@@ -69,9 +69,13 @@ defmodule AshScylla.RepoTest do
   end
 
   describe "config_to_conn_opts/1" do
-    test "returns default nodes when not configured" do
+    test "returns the configured nodes" do
       opts = AshScylla.Repo.config_to_conn_opts(TestRepo)
-      assert Keyword.get(opts, :nodes) == ["127.0.0.1:9042"]
+
+      # The nodes come from the repository's configuration, which the test
+      # suite lets a developer point at their own ScyllaDB.
+      assert Keyword.get(opts, :nodes) == TestRepo.config()[:nodes]
+      assert Keyword.get(opts, :nodes) != []
     end
 
     test "includes keyspace when configured" do

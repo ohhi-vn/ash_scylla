@@ -44,7 +44,8 @@ defmodule AshScylla.Query do
   - `:upsert?` — whether this query uses upsert semantics
   - `:upsert_fields` — fields to upsert on conflict
   - `:upsert_identity` — identity to use for upsert conflict resolution
-  - `:keyset` — keyset pagination cursor
+  - `:keyset` — the keyset pagination request: the cursor and its direction
+  - `:keyset_clause` — the resolved keyset clause the query builder renders
   - `:aggregates` — list of aggregate specifications
   - `:group_by` — optional list of columns for GROUP BY
   """
@@ -64,7 +65,8 @@ defmodule AshScylla.Query do
           upsert?: boolean(),
           upsert_fields: list(atom()),
           upsert_identity: atom() | nil,
-          keyset: term(),
+          keyset: map() | nil,
+          keyset_clause: map() | nil,
           aggregates: list(map()),
           group_by: list(atom()) | nil
         }
@@ -83,6 +85,7 @@ defmodule AshScylla.Query do
     upsert_fields: [],
     upsert_identity: nil,
     keyset: nil,
+    keyset_clause: nil,
     aggregates: [],
     group_by: nil,
     filters: [],

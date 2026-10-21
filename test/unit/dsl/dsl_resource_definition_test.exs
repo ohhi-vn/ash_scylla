@@ -449,7 +449,7 @@ defmodule AshScylla.DslResourceTest do
       assert DataLayer.can?(SimpleResource, :filter) == true
       assert DataLayer.can?(SimpleResource, :limit) == true
       assert DataLayer.can?(SimpleResource, :select) == true
-      assert DataLayer.can?(SimpleResource, :multitenancy) == true
+      assert DataLayer.can?(SimpleResource, :multitenancy) == false
       assert DataLayer.can?(SimpleResource, :bulk_create) == true
       assert DataLayer.can?(SimpleResource, :upsert) == true
       assert DataLayer.can?(SimpleResource, :keyset) == true
@@ -534,11 +534,13 @@ defmodule AshScylla.DslResourceTest do
       assert error.message =~ "UNION"
     end
 
-    test "calculate stores calculation in context" do
+    test "add_calculations stores the calculation in context" do
       query = DataLayer.resource_to_query(FullConfigResource, nil)
-      calculation = %{name: :full_name, expr: fn r -> r end}
-      {:ok, result} = DataLayer.calculate(query, calculation, nil)
-      assert result.context.calculations == [calculation]
+      calculation = %Ash.Query.Calculation{name: :full_name, module: nil, opts: []}
+
+      {:ok, result} = DataLayer.add_calculations(query, [{calculation, 1}], FullConfigResource)
+
+      assert [{^calculation, _expression}] = result.context.calculations
     end
 
     test "add_aggregate stores aggregate in context" do

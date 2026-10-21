@@ -9,13 +9,15 @@ defmodule AshScylla.SearchFanOutIntegrationTest do
 
   use ExUnit.Case, async: false
 
-  require Logger
-
   alias AshScylla.Search
   alias AshScylla.Search.{Indexer, Storage}
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   defmodule FanOutRepo do
     use AshScylla.Repo, otp_app: :ash_scylla
   end
@@ -116,27 +118,22 @@ defmodule AshScylla.SearchFanOutIntegrationTest do
   end
 
   test "both strategies return identical results on a real index" do
-    if direct_connect?() do
-      for query <- [
-            "phoenix",
-            "phoenix elixir",
-            "phoenix OR scylladb",
-            "phoenix NOT scylladb",
-            ~s("phoenix framework")
-          ] do
-        {:ok, multi} =
-          Search.search(repo(), test_keyspace(), query, fetch_strategy: :multi_partition)
+    for query <- [
+          "phoenix",
+          "phoenix elixir",
+          "phoenix OR scylladb",
+          "phoenix NOT scylladb",
+          ~s("phoenix framework")
+        ] do
+      {:ok, multi} =
+        Search.search(repo(), test_keyspace(), query, fetch_strategy: :multi_partition)
 
-        {:ok, fan} = Search.search(repo(), test_keyspace(), query, fetch_strategy: :fan_out)
+      {:ok, fan} = Search.search(repo(), test_keyspace(), query, fetch_strategy: :fan_out)
 
-        assert multi.entries == fan.entries,
-               "strategies must agree for #{inspect(query)}"
+      assert multi.entries == fan.entries,
+             "strategies must agree for #{inspect(query)}"
 
-        assert multi.total_count == fan.total_count
-      end
-    else
-      Logger.warning("No ScyllaDB connection available — skipping test")
-      :ok
+      assert multi.total_count == fan.total_count
     end
   end
 end

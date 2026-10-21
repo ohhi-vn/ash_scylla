@@ -211,6 +211,11 @@ defmodule AshScylla.Migration do
   single-column index is generated per column. The sole partition key column is
   skipped — it is already indexed by the partitioner.
 
+  The options a secondary index declares are rendered into the statement. CQL
+  only accepts options on a *custom* index, so an index that carries options
+  is generated as a custom index, using the `custom` option as the index
+  class.
+
   The table reference is unqualified; the keyspace context is applied by the
   connection (via `USE keyspace`) at execution time.
   """
@@ -229,10 +234,72 @@ defmodule AshScylla.Migration do
             "idx_#{table_name}_#{col}"
           end
 
-        "CREATE INDEX IF NOT EXISTS #{index_name} ON #{qualified} (#{AshScylla.Identifier.quote_name(col)})"
+        create_index_statement(index_name, qualified, col, idx)
       end)
     end)
   end
+
+  # The `CREATE INDEX` statement of one secondary index.
+  #
+  # An index that declares options is a custom index: CQL refuses options on
+  # an ordinary secondary index.
+  @spec create_index_statement(String.t(), String.t(), atom(), term()) :: String.t()
+  defp create_index_statement(index_name, qualified, column, idx) do
+    options = idx_options(idx)
+    custom = idx_custom_class(idx)
+
+    base =
+      case custom do
+        nil ->
+          "CREATE INDEX IF NOT EXISTS #{index_name} ON #{qualified} (#{AshScylla.Identifier.quote_name(column)})"
+
+        custom ->
+          "CREATE CUSTOM INDEX IF NOT EXISTS #{index_name} ON #{qualified} " <>
+            "(#{AshScylla.Identifier.quote_name(column)}) USING #{quote_literal(custom)}"
+      end
+
+    case options do
+      [] -> base
+      options -> base <> " WITH OPTIONS = {#{render_options(options)}}"
+    end
+  end
+
+  # The options of a secondary index, without the ones that are not options.
+  @spec idx_options(term()) :: keyword()
+  defp idx_options(%{options: options}) when is_list(options) do
+    Enum.reject(options, fn {key, _value} -> key in [:name, :custom] end)
+  end
+
+  defp idx_options(_idx), do: []
+
+  # The index class of a custom secondary index.
+  @spec idx_custom_class(term()) :: String.t() | nil
+  defp idx_custom_class(%{options: options}) when is_list(options) do
+    case Keyword.get(options, :custom) do
+      nil -> nil
+      custom -> to_string(custom)
+    end
+  end
+
+  defp idx_custom_class(_idx), do: nil
+
+  # Renders the options of a secondary index as the body of a CQL map.
+  @spec render_options(keyword()) :: String.t()
+  defp render_options(options) do
+    options
+    |> Enum.map_join(", ", fn {key, value} ->
+      "#{quote_literal(to_string(key))}: #{render_option_value(value)}"
+    end)
+  end
+
+  @spec render_option_value(term()) :: String.t()
+  defp render_option_value(value) when is_binary(value), do: quote_literal(value)
+  defp render_option_value(value) when is_boolean(value), do: to_string(value)
+  defp render_option_value(value) when is_number(value), do: to_string(value)
+  defp render_option_value(value) when is_atom(value), do: quote_literal(to_string(value))
+  defp render_option_value(value), do: quote_literal(to_string(value))
+
+  defp quote_literal(value), do: "'" <> String.replace(value, "'", "''") <> "'"
 
   @doc """
   Executes migration CQL via the Migrator.

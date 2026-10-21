@@ -470,27 +470,47 @@ defmodule Mix.Tasks.AshScylla.Migrate do
 
   defp apply_schema_change(module, repo, dry_run, nodes) do
     statements = module.change() |> AshScylla.Schema.flatten()
+    target = migration_target(module, repo)
+
+    case target.domain do
+      nil ->
+        :ok
+
+      domain ->
+        Mix.shell().info("    domain: #{inspect(domain)}")
+    end
 
     if statements == [] do
       Mix.shell().info("    (no statements)")
       :ok
     else
-      execute_schema_statements(statements, repo, dry_run, nodes)
+      execute_schema_statements(statements, target, dry_run, nodes)
     end
   end
 
-  defp execute_schema_statements(statements, repo, dry_run, nodes) do
+  # The keyspace a migration is applied to, and the domain it belongs to.
+  #
+  # A migration that records the resource it was generated for is applied to
+  # the keyspace of that resource — so that a run spanning several domains
+  # applies each domain's migrations to that domain's keyspace. A migration
+  # that records no resource (a hand-written one, or one generated before the
+  # target was recorded) is applied to the keyspace of the session.
+  defp migration_target(module, repo) do
+    AshScylla.Schema.target(module, repo.keyspace())
+  end
+
+  defp execute_schema_statements(statements, target, dry_run, nodes) do
     if dry_run do
       Enum.each(statements, &Mix.shell().info("    #{&1}"))
       :ok
     else
-      run_migrator(statements, repo, nodes)
+      run_migrator(statements, target, nodes)
     end
   end
 
-  defp run_migrator(statements, repo, nodes) do
+  defp run_migrator(statements, target, nodes) do
     case AshScylla.Migrator.run(nodes, statements,
-           keyspace: repo.keyspace(),
+           keyspace: target.keyspace,
            connect_timeout: 10_000
          ) do
       {:ok, _} ->

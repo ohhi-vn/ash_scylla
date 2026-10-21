@@ -18,9 +18,13 @@ defmodule AshScylla.MigratorTest do
       SCYLLA_DIRECT=1 SCYLLA_HOST=127.0.0.1 SCYLLA_PORT=9051 mix test test/unit/migrator/migrator_test.exs
   """
   use ExUnit.Case, async: false
-
   @moduletag :integration
 
+  # Skip (rather than silently pass) when no database can be reached. The
+  # reason is evaluated when this module is loaded, which is after
+  # `test/test_helper.exs` has run, so the reachability probe is already
+  # memoised.
+  @moduletag skip: AshScylla.Test.Database.unavailable_reason()
   require Logger
 
   alias AshScylla.{Connection, Migrator, TestRepo}

@@ -1,11 +1,12 @@
-defmodule AshScylla.FilterRejectionIntegrationTest do
+defmodule AshScylla.FilterRejectionTest do
   @moduledoc """
-  Integration tests verifying that filters on unindexed columns
+  Unit tests verifying that filters on unindexed columns
   are rejected at query-plan time with actionable error messages.
+
+  These tests are hermetic — they exercise `FilterValidator` directly and
+  never touch a database.
   """
   use ExUnit.Case, async: true
-
-  @moduletag :integration
 
   alias AshScylla.DataLayer.FilterValidator
 

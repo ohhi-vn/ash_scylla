@@ -19,7 +19,40 @@ defmodule AshScylla.Test do
       assert AshScylla.DataLayer.can?(nil, :keyset) == true
       assert AshScylla.DataLayer.can?(nil, :boolean_filter) == true
       assert AshScylla.DataLayer.can?(nil, :nested_expressions) == true
-      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %{}}) == true
+    end
+
+    test "reports which filter expressions it can translate" do
+      # The operators the query builder can translate.
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Operator.Eq{}}) == true
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Operator.NotEq{}}) == true
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Operator.In{}}) == true
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Operator.IsNil{}}) == true
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Operator.Has{}}) == true
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Function.Contains{}}) == true
+
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Function.StringStartsWith{}}) ==
+               true
+
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Function.StringEndsWith{}}) ==
+               true
+
+      # An operator the data layer cannot translate is reported as
+      # unsupported, so that Ash refuses the request instead of building a
+      # filter that would mean something else.
+      assert AshScylla.DataLayer.can?(
+               nil,
+               {:filter_expr, %Ash.Query.Operator.Eq{operator: :nope}}
+             ) ==
+               false
+
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %{}}) == false
+
+      # A function is supported: the data layer evaluates function expressions
+      # in Elixir when it computes a calculation, and Ash consults this same
+      # capability while hydrating a calculation's expression. A function that
+      # reaches a WHERE clause is still rejected — by the translator.
+      assert AshScylla.DataLayer.can?(nil, {:filter_expr, %Ash.Query.Function.IsDistinctFrom{}}) ==
+               true
     end
 
     test "returns true for action features" do
@@ -118,7 +151,10 @@ defmodule AshScylla.Test do
       assert {:ok, report} = AshScylla.verify(AshScylla.TestRepo, check_connection?: false)
 
       assert report.repo == AshScylla.TestRepo
-      assert report.nodes == ["127.0.0.1:9042"]
+
+      # The nodes come from the repository's configuration, which the test
+      # suite lets a developer point at their own ScyllaDB.
+      assert report.nodes == AshScylla.TestRepo.config()[:nodes]
       assert report.keyspace == "ash_scylla_dev"
       assert report.connection.checked? == false
       assert report.connection.release_version == :skipped
