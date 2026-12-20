@@ -23,7 +23,8 @@ defmodule Mix.Tasks.AshScylla.Setup do
     otp_app = Mix.Project.config()[:app]
 
     if otp_app do
-      Application.load(otp_app)
+      _ = Application.load(otp_app)
+      :ok
     end
 
     repo = find_repo(opts)
@@ -102,6 +103,7 @@ defmodule Mix.Tasks.AshScylla.Setup do
         parts
         |> Enum.join(".")
         |> Macro.camelize()
+        |> String.split(".")
         |> Module.concat()
 
       _ ->

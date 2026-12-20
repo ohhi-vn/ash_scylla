@@ -44,6 +44,30 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
     end
   end
 
+  defmodule KeysetResource do
+    @moduledoc false
+    use Ash.Resource,
+      domain: nil,
+      data_layer: AshScylla.DataLayer
+
+    import AshScylla.DataLayer.Dsl
+
+    scylla do
+      table("keyset_resource")
+      partition_key(:org_id)
+      clustering_key(:created_at)
+    end
+
+    attributes do
+      attribute(:org_id, :string, primary_key?: true, public?: true, allow_nil?: false)
+      attribute(:created_at, :utc_datetime, primary_key?: true, public?: true, allow_nil?: false)
+    end
+
+    actions do
+      defaults([:read])
+    end
+  end
+
   defmodule MultiPkResource do
     @moduledoc false
     use Ash.Resource,
@@ -717,6 +741,246 @@ defmodule AshScylla.QueryAdvancedPipelineTest do
       sorts = ["invalid", %{field: :name, direction: :asc}]
       {clause, _params} = QueryBuilder.build_order_by(sorts)
       assert clause == "name asc"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Remaining branch coverage
+  # ---------------------------------------------------------------------------
+
+  defp data_layer(overrides) do
+    Map.merge(
+      %AshScylla.Query{
+        resource: TenantResource,
+        table: "tenant_resource",
+        filters: [],
+        sorts: [],
+        limit: nil,
+        select: nil,
+        distinct: nil,
+        keyset: nil,
+        keyset_clause: nil,
+        aggregates: [],
+        group_by: nil
+      },
+      Map.new(overrides)
+    )
+  end
+
+  describe "WHERE joins and keyset ordering" do
+    test "a filter and a keyset clause are joined with AND" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(
+          data_layer(
+            filters: [%{operator: :eq, left: %{name: :status}, right: %{value: "active"}}],
+            keyset_clause: %{
+              mode: :token,
+              columns: [:id],
+              values: ["abc"],
+              direction: :after
+            }
+          )
+        )
+
+      assert query =~ "WHERE status = ? AND TOKEN(id) > TOKEN(?)"
+    end
+
+    test "keyset ordering uses the clustering column of the keyset clause" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(
+          data_layer(
+            keyset: %{cursor: nil, direction: :after},
+            keyset_clause: %{
+              mode: :partition,
+              columns: [:org_id, :user_id],
+              values: ["o", "u"],
+              direction: :after
+            }
+          )
+        )
+
+      assert query =~ "ORDER BY user_id asc"
+    end
+
+    test "keyset ordering is descending for a before cursor" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(
+          data_layer(
+            keyset: %{cursor: nil, direction: :before},
+            keyset_clause: %{
+              mode: :partition,
+              columns: [:org_id, :user_id],
+              values: ["o", "u"],
+              direction: :before
+            }
+          )
+        )
+
+      assert query =~ "ORDER BY user_id desc"
+    end
+
+    test "keyset ordering falls back to the resource clustering column" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(
+          data_layer(
+            resource: KeysetResource,
+            table: "keyset_resource",
+            keyset: %{cursor: nil, direction: :after},
+            keyset_clause: %{
+              mode: :token,
+              columns: [:org_id],
+              values: ["o"],
+              direction: :after
+            }
+          )
+        )
+
+      assert query =~ "ORDER BY created_at asc"
+    end
+
+    test "keyset ordering is empty when the resource has no clustering column" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(
+          data_layer(
+            keyset: %{cursor: nil, direction: :after},
+            keyset_clause: %{
+              mode: :token,
+              columns: [:id],
+              values: ["abc"],
+              direction: :after
+            }
+          )
+        )
+
+      refute query =~ "ORDER BY"
+    end
+  end
+
+  describe "select clause shapes" do
+    test "select columns with aggregates and no group by" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(
+          data_layer(
+            select: [:status],
+            aggregates: [%{kind: :count, name: :total, field: :id}]
+          )
+        )
+
+      assert query =~ "SELECT status, COUNT(id) AS total FROM tenant_resource"
+    end
+
+    test "an unknown select shape falls back to all columns" do
+      {:ok, {query, _params}} =
+        QueryBuilder.build_optimized_query(data_layer(distinct: %{column: :status}))
+
+      assert query =~ "SELECT * FROM tenant_resource"
+    end
+
+    test "a sum aggregate without a field is refused" do
+      assert_raise AshScylla.Error, ~r/SUM aggregate does not name the field/, fn ->
+        QueryBuilder.build_optimized_query(
+          data_layer(aggregates: [%{kind: :sum, name: :total_age, field: nil}])
+        )
+      end
+    end
+  end
+
+  describe "keyset clause arities" do
+    test "nil builds no clause" do
+      assert QueryBuilder.build_keyset_clause(nil) == {"", []}
+    end
+
+    test "a request map builds the token clause" do
+      assert QueryBuilder.build_keyset_clause(%{
+               mode: :token,
+               columns: [:id],
+               values: ["x"],
+               direction: :after
+             }) == {"TOKEN(id) > TOKEN(?)", ["x"]}
+    end
+
+    test "a partition request builds an equality on the partition key" do
+      assert QueryBuilder.build_keyset_clause(
+               %{
+                 mode: :partition,
+                 columns: [:org_id, :user_id],
+                 values: ["o", "u"],
+                 direction: :before
+               },
+               %MapSet{},
+               %{}
+             ) == {"org_id = ? AND user_id < ?", ["o", "u"]}
+    end
+
+    test "a legacy map through the typed arity keeps the token shape" do
+      assert QueryBuilder.build_keyset_clause(
+               %{partition_keys: [:id], values: ["x"], direction: :after},
+               %MapSet{},
+               %{}
+             ) == {"TOKEN(id) > TOKEN(?)", ["x"]}
+    end
+  end
+
+  describe "uuid conversion and operator edge cases" do
+    test "a UUID string on a UUID column becomes a 16-byte binary" do
+      uuid = "550e8400-e29b-41d4-a716-446655440000"
+
+      {:ok, {cql, params}} =
+        QueryBuilder.build_where_clause(
+          [%{name: :id, op: :eq, right: %{value: uuid}}],
+          MapSet.new([:id]),
+          %{}
+        )
+
+      assert cql == "id = ?"
+      assert [{"uuid", <<_::128>>}] = params
+    end
+
+    test "a non-UUID string on a UUID column is left untouched" do
+      {:ok, {_cql, params}} =
+        QueryBuilder.build_where_clause(
+          [%{name: :id, op: :eq, right: %{value: "not-a-uuid"}}],
+          MapSet.new([:id]),
+          %{}
+        )
+
+      assert params == [{"uuid", "not-a-uuid"}]
+    end
+
+    test "an OR boolean expression over one field is rewritten to IN" do
+      filter = %Ash.Query.BooleanExpression{
+        op: :or,
+        left: %{name: :status, op: :eq, right: %{value: "a"}},
+        right: %{name: :status, op: :eq, right: %{value: "b"}}
+      }
+
+      assert {cql, params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      assert cql =~ "status IN (?, ?)"
+      assert params == ["a", "b"]
+    end
+
+    test "IN with a non-list right value is refused" do
+      filter = %{operator: :in, left: %{name: :status}, right: %{value: "not-a-list"}}
+
+      assert_raise AshScylla.Error, fn ->
+        QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      end
+    end
+
+    test "is_nil with a non-boolean value is refused" do
+      filter = %{operator: :is_nil, left: %{name: :email}, right: %{value: "junk"}}
+
+      assert_raise AshScylla.Error, fn ->
+        QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      end
+    end
+
+    test "token with a non-list right value is refused" do
+      filter = %{operator: :token, left: %{name: :id}, right: %{value: "junk"}}
+
+      assert_raise AshScylla.Error, fn ->
+        QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
+      end
     end
   end
 end

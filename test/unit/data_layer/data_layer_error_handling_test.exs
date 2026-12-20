@@ -11,7 +11,6 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
   use ExUnit.Case, async: false
 
   alias AshScylla.DataLayer
-  alias AshScylla.Error
   alias AshScylla.Error.ScyllaError
   alias AshScylla.Query
 
@@ -37,7 +36,7 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
   # Test resources with mock repos
   defmodule TestResourceForError do
     use Ash.Resource,
-      domain: AshScylla.TestDomain,
+      domain: nil,
       data_layer: AshScylla.DataLayer
 
     import AshScylla.DataLayer.Dsl
@@ -60,7 +59,7 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
 
   defmodule TestResourceForTimeout do
     use Ash.Resource,
-      domain: AshScylla.TestDomain,
+      domain: nil,
       data_layer: AshScylla.DataLayer
 
     import AshScylla.DataLayer.Dsl
@@ -83,7 +82,7 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
 
   defmodule TestResourceForReadTimeout do
     use Ash.Resource,
-      domain: AshScylla.TestDomain,
+      domain: nil,
       data_layer: AshScylla.DataLayer
 
     import AshScylla.DataLayer.Dsl
@@ -162,7 +161,8 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
       query = base_query()
       changeset = changeset_for_read_timeout()
 
-      result = DataLayer.destroy_query(query, changeset, [], TestResourceForReadTimeout)
+      result =
+        DataLayer.destroy_query(query, changeset, TestResourceForReadTimeout, [])
 
       assert {:error, %ScyllaError{type: :timeout, message: message}} = result
       assert message =~ "Query timeout"
@@ -212,7 +212,7 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
       }
 
       assert_raise AshScylla.Error, fn ->
-        DataLayer.destroy_query(query, changeset, [], TestResourceForError)
+        DataLayer.destroy_query(query, changeset, TestResourceForError, [])
       end
     end
 
@@ -248,7 +248,7 @@ defmodule AshScylla.DataLayerErrorHandlingTest do
           e -> e
         end,
         try do
-          DataLayer.destroy_query(query, changeset, [], TestResourceForError)
+          DataLayer.destroy_query(query, changeset, TestResourceForError, [])
         rescue
           e -> e
         end,

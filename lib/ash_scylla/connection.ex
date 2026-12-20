@@ -587,7 +587,7 @@ defmodule AshScylla.Connection do
   @doc false
   @spec validate_keyspace!(String.t()) :: :ok | no_return()
   def validate_keyspace!(keyspace) do
-    AshScylla.Identifier.validate_keyspace!(keyspace)
+    _ = AshScylla.Identifier.validate_keyspace!(keyspace)
     :ok
   end
 

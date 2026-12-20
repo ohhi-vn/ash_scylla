@@ -64,6 +64,15 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
       saw = collect_until_done([])
       deletes = for({"delete", t} <- saw, do: t)
       assert Enum.sort(deletes) == ["hello", "shared", "world"]
+
+      field_deletes = for({:field_delete, pair} <- saw, do: pair)
+
+      assert Enum.sort(field_deletes) == [
+               {"body", "shared"},
+               {"body", "world"},
+               {"title", "hello"}
+             ]
+
       assert Enum.any?(saw, &match?({:fields_cleared, [<<_::128>>]}, &1))
     end
 
@@ -99,6 +108,10 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
       assert {"delete", "solo"} in saw
       assert {"upsert", {"shared", 5}} in saw
       refute {"delete", "shared"} in saw
+
+      field_deletes = for({:field_delete, pair} <- saw, do: pair)
+      assert Enum.sort(field_deletes) == [{"title", "shared"}, {"title", "solo"}]
+
       assert Enum.any?(saw, &match?({:fields_cleared, [<<_::128>>, "title"]}, &1))
 
       # Stats after the field removal: df -1 for the solo term, doc length
@@ -133,6 +146,10 @@ defmodule AshScylla.Search.Indexer.DeleterTest do
     receive do
       {:cql, {cql, params}} = msg ->
         cond do
+          cql =~ ~r/DELETE FROM .*search_post_field_terms/ ->
+            [field, term, _uuid_binary = <<_::128>>] = params
+            collect_until_done([{:field_delete, {field, term}} | acc])
+
           cql =~ ~r/DELETE FROM .*search_post_terms/ ->
             [term, _uuid_binary = <<_::128>>] = params
             collect_until_done([{"delete", term} | acc])

@@ -9,6 +9,12 @@ defmodule AshScylla.CompressionAlgorithmsTest do
 
   alias AshScylla.DataLayer.Compression
 
+  # Routes a deliberately mistyped value through a `term()`-typed helper so
+  # the compiler does not (correctly) reject the call site at compile time;
+  # the runtime error path is what these tests exercise.
+  @spec as_term(term()) :: term()
+  defp as_term(value), do: value
+
   describe "lz4 algorithm dispatch" do
     test "compress reports the missing package" do
       assert_raise ArgumentError, ~r/LZ4 compression requires the :lz4 package/, fn ->
@@ -61,7 +67,7 @@ defmodule AshScylla.CompressionAlgorithmsTest do
 
   test "unknown algorithms are rejected before compression" do
     assert_raise ArgumentError, ~r/Unknown compression algorithm/, fn ->
-      Compression.compress("payload", :brotli)
+      Compression.compress("payload", as_term(:brotli))
     end
   end
 end

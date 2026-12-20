@@ -415,13 +415,13 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec data_layer_keyset_by_default?() :: boolean()
+  @spec data_layer_keyset_by_default?() :: true
   def data_layer_keyset_by_default? do
     true
   end
 
   @impl Ash.DataLayer
-  @spec return_query(t(), Ash.Resource.t()) :: {:ok, t()} | {:error, term()}
+  @spec return_query(t(), Ash.Resource.t()) :: {:ok, t()}
   def return_query(data_layer_query, _resource) do
     {:ok, data_layer_query}
   end
@@ -483,7 +483,7 @@ defmodule AshScylla.DataLayer do
 
   # Reads a switch the repository configures (`disable_lwt?`,
   # `disable_atomic_actions?`).
-  @spec repo_flag?(module(), atom()) :: boolean()
+  @spec repo_flag?(module(), :disable_atomic_actions? | :disable_lwt?) :: boolean()
   defp repo_flag?(resource, flag) do
     case repo_for(resource) do
       repo when is_atom(repo) ->
@@ -497,7 +497,7 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec in_transaction?(Ash.Resource.t()) :: boolean()
+  @spec in_transaction?(Ash.Resource.t()) :: false
   def in_transaction?(_resource) do
     # ScyllaDB doesn't have a traditional transaction state.
     # LWT operations are atomic but not part of a multi-statement transaction.
@@ -518,7 +518,7 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec rollback(Ash.Resource.t(), term()) :: :ok | {:error, term()}
+  @spec rollback(Ash.Resource.t(), term()) :: :ok
   def rollback(_resource, _reason) do
     # ScyllaDB doesn't support rollback of multi-statement transactions.
     # Individual LWT operations are atomic and don't need rollback.
@@ -631,7 +631,7 @@ defmodule AshScylla.DataLayer do
   # The mode a resource declares is honoured — a read that cannot be paginated
   # the way the resource asks for is refused, rather than paginated in a way
   # the resource did not ask for.
-  @spec ensure_pagination_mode(module()) :: :ok | {:error, term()}
+  @spec ensure_pagination_mode(module()) :: :ok | {:error, AshScylla.Error.t()}
   defp ensure_pagination_mode(resource) do
     case Dsl.pagination(resource) do
       :offset ->
@@ -656,7 +656,8 @@ defmodule AshScylla.DataLayer do
   # A read that cannot be ordered is refused with an explicit error rather
   # than answered with a page whose rows are in an arbitrary order — which
   # would repeat and skip rows from one page to the next.
-  @spec ensure_partition_restricted(Ash.Resource.t(), list()) :: :ok | {:error, term()}
+  @spec ensure_partition_restricted(Ash.Resource.t(), list()) ::
+          :ok | {:error, AshScylla.Error.t()}
   defp ensure_partition_restricted(resource, filters) do
     case Keyset.partition_key_restricted?(resource, filters) do
       true ->
@@ -745,7 +746,7 @@ defmodule AshScylla.DataLayer do
   # The number of rows a page holds, as opposed to the number of rows the
   # statement asks for. A paginated read fetches one row more than the page
   # holds, so that it can tell whether the page is the last one.
-  @spec page_limit(pos_integer() | nil, term()) :: pos_integer() | nil
+  @spec page_limit(pos_integer() | nil, map() | nil) :: pos_integer() | nil
   defp page_limit(limit, _keyset), do: limit
 
   # Splits the fetched rows into the page and the answer to "are there more
@@ -795,7 +796,7 @@ defmodule AshScylla.DataLayer do
   #
   # A page that has no more rows after it is the last page, and Ash reads the
   # cursor of the last record as the answer to "are there more rows?".
-  @spec drop_last_cursor(list()) :: list()
+  @spec drop_last_cursor([struct()]) :: list()
   defp drop_last_cursor(records) do
     case List.pop_at(records, -1) do
       {nil, _rest} ->
@@ -820,7 +821,10 @@ defmodule AshScylla.DataLayer do
   @spec fetch_all_rows(module(), String.t(), list(), keyword(), pos_integer() | nil) ::
           {:ok, list(), list() | nil} | {:error, term()}
   defp fetch_all_rows(repo, query, params, opts, limit) do
-    if function_exported?(repo, :query_all, 3) do
+    # `function_exported?/3` does not load the module: a repo that has not
+    # been touched yet would look like it lacks `query_all/3`, and the read
+    # would silently return only the first server page.
+    if Code.ensure_loaded?(repo) and function_exported?(repo, :query_all, 3) do
       opts = if is_integer(limit), do: Keyword.put(opts, :max_rows, limit), else: opts
 
       case repo.query_all(query, params, opts) do
@@ -920,7 +924,7 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec offset(t(), non_neg_integer() | nil, Ash.Resource.t()) :: {:ok, t()} | {:error, term()}
+  @spec offset(t(), non_neg_integer() | nil, Ash.Resource.t()) :: {:ok, t()}
   def offset(data_layer_query, offset, _resource) when offset in [nil, 0] do
     # An offset of zero is the same as no offset at all: the first page of
     # the result set.
@@ -941,7 +945,7 @@ defmodule AshScylla.DataLayer do
 
   # A note about the pagination mode the resource declares, for the error that
   # refuses an offset.
-  @spec declared_pagination_mode(atom() | nil) :: String.t()
+  @spec declared_pagination_mode(nil | :offset | :token) :: String.t()
   defp declared_pagination_mode(nil), do: ""
 
   defp declared_pagination_mode(mode) do
@@ -963,7 +967,7 @@ defmodule AshScylla.DataLayer do
   # ============================================================================
 
   @impl Ash.DataLayer
-  @spec set_tenant(t(), term(), Ash.Resource.t()) :: {:ok, t()}
+  @spec set_tenant(Ash.Resource.t(), t(), term()) :: {:ok, t()}
   def set_tenant(resource, data_layer_query, tenant) do
     if is_nil(resource) do
       {:ok, %{data_layer_query | tenant: tenant}}
@@ -1265,8 +1269,15 @@ defmodule AshScylla.DataLayer do
   # ============================================================================
 
   @impl Ash.DataLayer
-  @spec update_query(t(), Ash.Changeset.t(), keyword(), Ash.Resource.t()) ::
-          {:ok, [Ash.Resource.t()]} | {:error, term()}
+  @spec update_query(
+          t(),
+          Ash.Changeset.t(),
+          Ash.Resource.t(),
+          Ash.DataLayer.bulk_update_options()
+        ) ::
+          :ok
+          | {:ok, Enumerable.t(Ash.Resource.Record.t())}
+          | {:error, term()}
   def update_query(data_layer_query, changeset, resource, _opts) do
     repo = repo(resource)
     opts = build_opts(resource, changeset.tenant, :update)
@@ -1313,9 +1324,17 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec destroy_query(t(), Ash.Changeset.t(), keyword(), Ash.Resource.t()) ::
-          :ok | {:error, term()}
-  def destroy_query(data_layer_query, changeset, _opts, resource) do
+  @spec destroy_query(
+          t(),
+          Ash.Changeset.t(),
+          Ash.Resource.t(),
+          Ash.DataLayer.bulk_update_options()
+        ) ::
+          :ok
+          | {:ok, Enumerable.t(Ash.Resource.Record.t())}
+          | {:error, term()}
+          | {:error, :no_rollback, term()}
+  def destroy_query(data_layer_query, changeset, resource, _opts) do
     repo = repo(resource)
     opts = build_opts(resource, changeset.tenant, :destroy)
     sanitized_table = qualified_table(resource, nil, changeset.tenant)
@@ -1382,8 +1401,12 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec combination_of(t(), term(), Ash.Resource.t()) :: {:ok, t()} | {:error, term()}
-  def combination_of(_data_layer_query, _combination, _resource) do
+  @spec combination_of(
+          [{:intersection, t()} | {:union, t()} | {:union_all, t()}],
+          Ash.Resource.t(),
+          Ash.Domain.t()
+        ) :: {:error, AshScylla.Error.ScyllaError.t()}
+  def combination_of(_combinations, _resource, _domain) do
     {:error,
      ScyllaError.from_error(
        "Combination queries (UNION/INTERSECT) are not supported in ScyllaDB/Cassandra. " <>
@@ -1396,8 +1419,7 @@ defmodule AshScylla.DataLayer do
   # ============================================================================
 
   @impl Ash.DataLayer
-  @spec add_aggregate(t(), Ash.Query.Aggregate.t(), Ash.Resource.t()) ::
-          {:ok, t()} | {:error, term()}
+  @spec add_aggregate(t(), Ash.Query.Aggregate.t(), Ash.Resource.t()) :: {:ok, t()}
   def add_aggregate(data_layer_query, aggregate, _resource) do
     # The aggregate is stored on the query struct — where the query builder
     # picks it up — and in the context, where the read path finds it again.
@@ -1413,8 +1435,7 @@ defmodule AshScylla.DataLayer do
   end
 
   @impl Ash.DataLayer
-  @spec add_aggregates(t(), [Ash.Query.Aggregate.t()], Ash.Resource.t()) ::
-          {:ok, t()} | {:error, term()}
+  @spec add_aggregates(t(), [Ash.Query.Aggregate.t()], Ash.Resource.t()) :: {:ok, t()}
   def add_aggregates(data_layer_query, aggregates, _resource) do
     %Query{context: context} = data_layer_query
     existing = Map.get(context, :aggregates, [])
@@ -1588,14 +1609,14 @@ defmodule AshScylla.DataLayer do
 
   @impl Ash.DataLayer
   @spec add_calculation(t(), Ash.Query.Calculation.t(), Ash.Expr.t(), Ash.Resource.t()) ::
-          {:ok, t()} | {:error, term()}
+          {:ok, t()}
   def add_calculation(data_layer_query, calculation, expression, resource) do
     add_calculations(data_layer_query, [{calculation, expression}], resource)
   end
 
   @impl Ash.DataLayer
   @spec add_calculations(t(), [{Ash.Query.Calculation.t(), Ash.Expr.t()}], Ash.Resource.t()) ::
-          {:ok, t()} | {:error, term()}
+          {:ok, t()}
   def add_calculations(data_layer_query, calculations, resource) do
     # A calculation's expression may only reference attributes the resource
     # actually has — a typo in an expression would otherwise surface as an
@@ -1748,7 +1769,6 @@ defmodule AshScylla.DataLayer do
   end
 
   # Builds a parameterized INSERT statement shared by insert/upsert/bulk paths.
-  @spec insert_query(String.t(), [String.t()], pos_integer() | nil, iodata()) :: String.t()
   defp insert_query(table, fields, ttl, suffix \\ []) do
     IO.iodata_to_binary([
       "INSERT INTO ",
@@ -1855,7 +1875,8 @@ defmodule AshScylla.DataLayer do
   #   * `%{module: module, opts: opts}` — a module-backed calculation, whose
   #     `calculate/2` is called with the record.
   #   * `%{expr: fun}` — a function that is called with the record.
-  @spec apply_calculations([Ash.Resource.t()], map(), module()) :: [Ash.Resource.t()]
+  @spec apply_calculations([Ash.Resource.Record.t()], map(), module()) ::
+          [Ash.Resource.Record.t()]
   defp apply_calculations(records, %{calculations: calculations}, resource)
        when is_list(calculations) do
     Enum.map(records, fn record ->
@@ -1871,7 +1892,7 @@ defmodule AshScylla.DataLayer do
   defp apply_calculations(records, _context, _resource), do: records
 
   # Computes one calculation's value for a record.
-  @spec calculate_value(term(), Ash.Resource.t(), module()) ::
+  @spec calculate_value(term(), Ash.Resource.Record.t(), module()) ::
           {:ok, atom(), term()} | {:error, term()}
   defp calculate_value({calculation, expression}, record, resource) do
     case evaluate_calculation(expression, record, resource) do
@@ -2331,7 +2352,10 @@ defmodule AshScylla.DataLayer do
   #
   # CQL's conditional form tests a column for equality, so anything else
   # cannot be expressed.
-  @spec equality_condition!(term(), module()) :: {atom(), term()}
+  @spec equality_condition!(
+          %{left: map(), right: binary() | number() | %{value: term()}},
+          module()
+        ) :: {atom(), term()}
   defp equality_condition!(%{left: left, right: right} = filter, resource) do
     unless match?(%{operator: :eq}, filter) or match?(%{op: :eq}, filter) do
       raise AshScylla.Error,
@@ -2363,7 +2387,7 @@ defmodule AshScylla.DataLayer do
   end
 
   # The value a condition compares against.
-  @spec condition_value(term(), module()) :: term()
+  @spec condition_value(binary() | number() | %{value: term()}, module()) :: term()
   defp condition_value(%{value: value}, _resource), do: value
 
   defp condition_value(value, _resource) when is_binary(value) or is_number(value), do: value
@@ -2450,7 +2474,7 @@ defmodule AshScylla.DataLayer do
     end)
   end
 
-  @spec get_primary_key_from_changeset(term(), module()) :: map()
+  @spec get_primary_key_from_changeset(map(), module()) :: map()
   defp get_primary_key_from_changeset(changeset, resource) do
     pk_from_attrs = get_primary_key(changeset, resource)
 
@@ -2797,7 +2821,16 @@ defmodule AshScylla.DataLayer do
     end
   end
 
-  @spec maybe_put(keyword(), atom(), term()) :: keyword()
+  @spec maybe_put(
+          keyword(),
+          :consistency
+          | :keyspace
+          | :serial_consistency
+          | :speculative_retry
+          | :speculative_retry_delay_ms
+          | :timeout,
+          term()
+        ) :: keyword()
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
@@ -2814,7 +2847,7 @@ defmodule AshScylla.DataLayer do
 
   # Normalize ScyllaDB/Xandra errors into AshScylla errors.
   @spec handle_result({:ok, term()} | :ok | {:error, term()}) ::
-          {:ok, term()} | :ok | {:error, term()}
+          {:ok, term()} | :ok | {:error, ScyllaError.t()}
   defp handle_result({:ok, _} = ok), do: ok
   defp handle_result(:ok), do: :ok
   defp handle_result({:error, %ScyllaError{}} = error), do: error
@@ -2932,7 +2965,7 @@ defmodule AshScylla.DataLayer do
     |> Enum.unzip()
   end
 
-  @spec build_pk_where_clause(term(), module(), [atom()]) :: {String.t(), [term()]}
+  @spec build_pk_where_clause(map(), module(), [atom()]) :: {String.t(), [term()]}
   defp build_pk_where_clause(changeset, resource, exclude_columns \\ []) do
     pk =
       changeset
@@ -2944,8 +2977,6 @@ defmodule AshScylla.DataLayer do
 
   # Shared helper for building SET or WHERE clauses from key-value pairs.
   # Returns {clause_string, wrapped_value}.
-  @spec build_set_or_where_clause(atom() | String.t(), term(), MapSet.t(), map(), module()) ::
-          {String.t(), term()}
   defp build_set_or_where_clause(key, value, uuid_fields, cql_types, resource) do
     sanitized = QueryBuilder.cql_identifier(to_string(key))
 

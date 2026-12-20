@@ -40,6 +40,11 @@ defmodule AshScylla.Search.IndexerTest do
       assert cql =~ "'title'"
       assert cql =~ "'body'"
 
+      # Per-field postings are written in the same batch.
+      assert cql =~ "search_post_field_terms"
+      assert cql =~ ~r/'title', 'elixir', \d+, #{@uuid}, 2/
+      assert cql =~ ~r/'body', 'guid', \d+, #{@uuid}, 1/
+
       # A second batch maintains document statistics (counters only).
       assert_received {:cql, {stats_cql, []}}
       assert stats_cql =~ ~r/"search_doc_stats" SET count = count \+ 1 .*'global'.*'total_docs'/s
@@ -49,6 +54,9 @@ defmodule AshScylla.Search.IndexerTest do
       assert stats_cql =~ ~r/count = count \+ 1 .*'term'.*'elixir'/s
       assert stats_cql =~ ~r/count = count \+ 1 .*'term'.*'phoenix'/s
       assert stats_cql =~ ~r/count = count \+ 1 .*'guid'/s
+
+      # Phrase bigrams are indexed but never enter the statistics.
+      refute String.contains?(stats_cql, <<0x1F>>)
     end
 
     test "returns {:error, :mock_error} when repo returns error" do
@@ -79,6 +87,14 @@ defmodule AshScylla.Search.IndexerTest do
       assert_received {:cql, {batch_cql, []}}
       assert batch_cql =~ ~r/'elixir', \d+, #{@uuid}, 2/
       assert batch_cql =~ ~r/'guid', \d+, #{@uuid}, 1/
+
+      # The removed per-field posting is deleted and the new one upserted.
+      assert_received {:cql, {field_delete_cql, ["body", "elixir", _uuid_binary]}}
+      assert field_delete_cql =~ ~r/DELETE FROM .*search_post_field_terms/
+
+      assert_received {:cql, {field_batch_cql, []}}
+      assert field_batch_cql =~ ~r/'body', 'guid', \d+, #{@uuid}, 1/
+
       assert_received {:cql, {fields_cql, params}}
       assert fields_cql =~ "'guid': 1"
       assert [_uuid_binary = <<_::128>>, "body"] = params
@@ -101,6 +117,9 @@ defmodule AshScylla.Search.IndexerTest do
 
       assert_received {:cql, {batch_cql, []}}
       assert batch_cql =~ ~r/'fresh', \d+, #{@uuid}, 1/
+
+      assert_received {:cql, {field_batch_cql, []}}
+      assert field_batch_cql =~ ~r/'body', 'fresh', \d+, #{@uuid}, 1/
 
       # Stats: df -1 for the removed term, +1 for the new one, length 2 -> 1.
       assert_received {:cql, {stats_cql, []}}

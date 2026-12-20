@@ -284,10 +284,10 @@ defmodule AshScylla.MultiDomainIntegrationTest do
         # The connection may already be gone — stopping it is best effort.
         try do
           AshScylla.Connection.stop(AshScylla.TestRepo)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end)
 
@@ -322,18 +322,11 @@ defmodule AshScylla.MultiDomainIntegrationTest do
                 ScyllaContainer.stop(container.container_id)
                 # The connection may already be gone — stopping it is best effort.
                 try do
-                  # The connection may already be gone — stopping it is best effort.
-                  try do
-                    AshScylla.Connection.stop(AshScylla.TestRepo)
-                  catch
-                    :exit, _reason -> :ok
-                  rescue
-                    _error -> :ok
-                  end
-                catch
-                  :exit, _reason -> :ok
+                  AshScylla.Connection.stop(AshScylla.TestRepo)
                 rescue
                   _error -> :ok
+                catch
+                  :exit, _reason -> :ok
                 end
               end)
 

@@ -3,6 +3,12 @@ defmodule AshScylla.DataLayer.CompressionTest do
 
   alias AshScylla.DataLayer.Compression
 
+  # Routes a deliberately mistyped value through a `term()`-typed helper so
+  # the compiler does not (correctly) reject the call site at compile time;
+  # the runtime error path is what these tests exercise.
+  @spec as_term(term()) :: term()
+  defp as_term(value), do: value
+
   describe "compress/2 and decompress/2" do
     test "deflate roundtrip" do
       original = String.duplicate("hello world compression test ", 10)
@@ -41,7 +47,7 @@ defmodule AshScylla.DataLayer.CompressionTest do
 
     test "raises on unknown algorithm" do
       assert_raise ArgumentError, ~r/Unknown compression algorithm/, fn ->
-        Compression.compress("test", :unknown_algo)
+        Compression.compress("test", as_term(:unknown_algo))
       end
     end
   end

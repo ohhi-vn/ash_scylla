@@ -198,7 +198,7 @@ defmodule AshScylla.DataLayer.Batch do
   @doc """
   Returns the default max statements per batch.
   """
-  @spec default_max_statements_per_batch() :: pos_integer()
+  @spec default_max_statements_per_batch() :: 500
   def default_max_statements_per_batch, do: @default_max_statements_per_batch
 
   # Returns the partition-key column names for a resource, or nil when the

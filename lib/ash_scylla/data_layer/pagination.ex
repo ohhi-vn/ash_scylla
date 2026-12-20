@@ -292,13 +292,13 @@ defmodule AshScylla.DataLayer.Pagination do
   @doc """
   Returns the default page size.
   """
-  @spec default_page_size() :: pos_integer()
+  @spec default_page_size() :: 50
   def default_page_size, do: @default_page_size
 
   @doc """
   Returns the maximum allowed page size.
   """
-  @spec max_page_size() :: pos_integer()
+  @spec max_page_size() :: 1000
   def max_page_size, do: @max_page_size
 
   defp build_where_clause(filters, uuid_fields, cql_types) do

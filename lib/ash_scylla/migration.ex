@@ -304,7 +304,8 @@ defmodule AshScylla.Migration do
   @doc """
   Executes migration CQL via the Migrator.
   """
-  @spec execute([String.t()], keyword()) :: {:ok, [term()]} | {:error, term()}
+  @spec execute([String.t()], keyword()) ::
+          {:ok, [term()]} | {:error, {non_neg_integer(), term()}}
   def execute(statements, opts \\ []) do
     nodes = Keyword.get(opts, :nodes, ["127.0.0.1:9042"])
     AshScylla.Migrator.run(nodes, statements, opts)

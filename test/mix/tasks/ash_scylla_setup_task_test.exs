@@ -36,6 +36,7 @@ defmodule Mix.Tasks.AshScylla.SetupTaskTest do
     def disable_lwt?, do: false
     def disable_atomic_actions?, do: false
     def installed_extensions, do: []
+    def search_enabled?, do: false
 
     def build_replication_clause(_opts), do: "{'class': 'NetworkTopologyStrategy'}"
   end
@@ -59,6 +60,7 @@ defmodule Mix.Tasks.AshScylla.SetupTaskTest do
     def disable_lwt?, do: false
     def disable_atomic_actions?, do: false
     def installed_extensions, do: []
+    def search_enabled?, do: false
 
     def build_replication_clause(_opts), do: "{'class': 'NetworkTopologyStrategy'}"
   end

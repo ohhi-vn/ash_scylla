@@ -25,10 +25,11 @@ defmodule AshScylla.DataLayer.Keyset do
   This module owns that translation:
 
     * `from_context/1` finds the cursor and its direction in the context.
-    * `resolve/3` decodes the cursor through `Ash.Page.Keyset.filter/4` — the
-      same decoder Ash itself uses, so the cursors the library hands out are
-      exactly the cursors it accepts — and turns the decoded values into the
-      clause the query builder renders.
+    * `resolve/3` decodes the cursor with the same format and validation
+      `Ash.Page.Keyset` uses — size cap, safe term decoding, expression
+      rejection, and casting values against the sorted fields — so the
+      cursors the library hands out are exactly the cursors it accepts, and
+      turns the decoded values into the clause the query builder renders.
 
   ## The shape of the clause
 
@@ -61,7 +62,6 @@ defmodule AshScylla.DataLayer.Keyset do
   """
 
   alias Ash.Error.Page, as: ErrorPage
-  alias Ash.Page
   alias Ash.Resource.Info
   alias AshScylla.DataLayer.Dsl
 
@@ -232,41 +232,109 @@ defmodule AshScylla.DataLayer.Keyset do
 
   # ── Decoding ───────────────────────────────────────────────────────────────
 
-  # Decodes the cursor through Ash's own decoder. That is what makes the
-  # library accept the cursors Ash hands to its clients, and what makes a
-  # malformed cursor fail with Ash's own `InvalidKeyset` error.
+  # Decodes the cursor with the same validation `Ash.Page.Keyset` applies:
+  # a size cap, safe term decoding, rejection of Ash expressions, an arity
+  # match against the sort, and casting each value against its field type.
+  # Invalid directions and sort shapes are rejected here as invalid keysets
+  # instead of raising inside the decoder.
   @spec decode(binary(), module(), list(), direction()) ::
           {:ok, [term()]} | {:error, term()}
-  defp decode(cursor, resource, sort_pairs, direction) do
-    ash_query = %Ash.Query{resource: resource}
-
-    case Page.Keyset.filter(ash_query, cursor, sort_pairs, direction) do
-      {:ok, _filters} ->
-        case decode_term(cursor) do
-          {:ok, values} when is_list(values) ->
-            {:ok, values}
-
-          _ ->
-            {:error, invalid_keyset(cursor, direction)}
-        end
-
-      {:error, %Ash.Error.Page.InvalidKeyset{} = error} ->
-        {:error, error}
-
-      {:error, error} ->
-        {:error, error}
+  defp decode(cursor, resource, sort_pairs, direction)
+       when is_binary(cursor) and direction in [:after, :before] do
+    with {:ok, values} <- decode_cursor_values(cursor, direction),
+         :ok <- validate_sort_pairs(sort_pairs, values, cursor, direction) do
+      cast_cursor_values(values, sort_pairs, resource, cursor, direction)
     end
+  end
+
+  defp decode(cursor, _resource, _sort_pairs, direction) do
+    {:error, invalid_keyset(cursor, direction)}
   end
 
   # The cursor is the Base64 encoding of the `term_to_binary` of the record's
   # sort values — the format `Ash.Page.Keyset` writes and reads.
-  @spec decode_term(binary()) :: {:ok, term()} | :error
-  defp decode_term(cursor) do
+  defp decode_cursor_values(cursor, direction) do
+    max_byte_size = Application.get_env(:ash, :max_keyset_byte_size, 10_240)
+
     with {:ok, decoded} <- Base.decode64(cursor),
-         {:ok, term} <- safe_binary_to_term(decoded) do
+         :ok <- check_keyset_size(decoded, max_byte_size),
+         {:ok, term} <- safe_binary_to_term(decoded),
+         :ok <- check_no_expression(term),
+         true <- is_list(term) do
       {:ok, term}
     else
-      _ -> :error
+      _ -> {:error, invalid_keyset(cursor, direction)}
+    end
+  end
+
+  # Compressed payloads (external term format tag 80) are never legitimate
+  # keysets, and uncompressed payloads are bounded by their own byte size.
+  defp check_keyset_size(<<131, 80, _::binary>>, _max), do: :error
+  defp check_keyset_size(binary, max) when byte_size(binary) > max, do: :error
+  defp check_keyset_size(_binary, _max), do: :ok
+
+  defp check_no_expression(term) do
+    case Ash.Expr.expr?(term) do
+      true -> :error
+      false -> :ok
+    end
+  end
+
+  defp validate_sort_pairs(sort_pairs, values, cursor, direction) do
+    valid? =
+      length(sort_pairs) == length(values) and
+        Enum.all?(sort_pairs, &valid_sort_pair?/1)
+
+    case valid? do
+      true -> :ok
+      false -> {:error, invalid_keyset(cursor, direction)}
+    end
+  end
+
+  defp valid_sort_pair?({field, direction})
+       when is_atom(field) and
+              direction in [
+                :asc,
+                :desc,
+                :asc_nils_first,
+                :asc_nils_last,
+                :desc_nils_first,
+                :desc_nils_last
+              ] do
+    true
+  end
+
+  defp valid_sort_pair?(_sort_pair), do: false
+
+  defp cast_cursor_values(values, sort_pairs, resource, cursor, direction) do
+    fields = Enum.map(sort_pairs, &elem(&1, 0))
+
+    values
+    |> Enum.zip(fields)
+    |> Enum.reduce_while({:ok, []}, fn {value, field}, {:ok, acc} ->
+      case cast_cursor_value(resource, field, value) do
+        {:ok, casted} -> {:cont, {:ok, [casted | acc]}}
+        :error -> {:halt, {:error, invalid_keyset(cursor, direction)}}
+      end
+    end)
+    |> case do
+      {:ok, casted} -> {:ok, Enum.reverse(casted)}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp cast_cursor_value(_resource, _field, nil), do: {:ok, nil}
+
+  defp cast_cursor_value(resource, field, value) do
+    case Info.field(resource, field) do
+      %{type: type, constraints: constraints} when not is_nil(type) ->
+        case Ash.Type.cast_input(type, value, constraints) do
+          {:ok, casted} -> {:ok, casted}
+          _ -> :error
+        end
+
+      _ ->
+        {:ok, value}
     end
   end
 

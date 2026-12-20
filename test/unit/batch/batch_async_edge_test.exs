@@ -30,6 +30,10 @@ defmodule AshScylla.BatchAsyncEdgeTest do
     actions do
       defaults([:read])
     end
+
+    resource do
+      require_primary_key?(false)
+    end
   end
 
   describe "batch_insert_async/3" do

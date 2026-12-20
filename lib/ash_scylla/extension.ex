@@ -75,7 +75,7 @@ defmodule AshScylla.Extension do
         Mix.shell().info("  [DRY RUN] Would create keyspace #{keyspace}")
       else
         Mix.shell().info("  Creating keyspace #{keyspace}...")
-        AshScylla.create_keyspace(repo, [])
+        _ = AshScylla.create_keyspace(repo, [])
         Mix.shell().info("  Keyspace #{keyspace} created.")
       end
     end
@@ -235,7 +235,7 @@ defmodule AshScylla.Extension do
       Mix.shell().info("  Keyspace #{keyspace} dropped.")
 
       Mix.shell().info("  Recreating keyspace #{keyspace}...")
-      AshScylla.create_keyspace(repo, [])
+      _ = AshScylla.create_keyspace(repo, [])
       Mix.shell().info("  Keyspace #{keyspace} recreated.")
     end
 

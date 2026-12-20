@@ -5,6 +5,109 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0]
+
+### Added
+
+- **Phrase adjacency postings**: the indexer now emits a synthetic bigram term
+  for every adjacent pair in a field's analyzed token sequence (joined by the
+  unit separator, which the analyzer can never produce), stored alongside the
+  ordinary postings. A phrase query fetches the bigram postings of its adjacent
+  words, so `"phoenix framework"` matches only documents where the words occur
+  adjacently and in order. Bigrams are indexed but never enter
+  `search_doc_stats` (they are not vocabulary terms and carry no document
+  frequency or length).
+- **Per-field postings table**: `search_post_field_terms` maps
+  `(field, term, shard)` → `post_id` + field term frequency. The builder,
+  updater, and deleter maintain it in the same batches as the document-level
+  postings (bigrams included per field), with diff-based updates remaining
+  exact.
+- **Richer query language**: parenthesized grouping with precedence
+  `NOT > AND > OR` (`(elixir OR erlang) AND beam`), `NOT`/`-` applied to
+  phrases and groups (`elixir NOT "web framework"`, `elixir -(java OR scala)`),
+  prefix terms (`elix*`), and field-scoped terms/phrases (`title:elixir`,
+  `title:"web framework"`). Legacy syntax keeps its meaning; dangling
+  operators remain tolerated.
+- **Bounded prefix expansion**: prefix terms expand against the vocabulary in
+  `search_doc_stats` scope `"term"` with a clustering-key range read
+  (`LIMIT cap + 1`). The cap defaults to 128 and is overridable with
+  `:prefix_expansion_limit`; an over-broad prefix fails with
+  `{:error, {:prefix_expansion_limit, prefix, limit}}` instead of returning
+  partial results.
+- **Field-weighted relevance**: the `:field_weights` search option accepts
+  `%{field => weight}`. A field's term frequencies are multiplied by its
+  weight when scoring; unlisted fields weigh 1.0 and weight 0 removes a
+  field's contribution. Per-field postings are only fetched for fields whose
+  weight deviates from 1.0, so the default path is unchanged.
+- **Phrase-adjacency scoring**: matched bigrams contribute their frequency
+  scaled by the average IDF of their constituent terms under TF-IDF/BM25, so
+  adjacent in-order matches outrank the same words scattered.
+- **Analyzer upgrades**: `Analyzer.analyze_with_positions/2` exposes the
+  order-preserving token sequence (`analyze/2` is rebuilt on it with unchanged
+  output); normalization now folds diacritics (`café` ≡ `cafe`, composed ≡
+  decomposed); tokenization keeps internal apostrophes (`don't` ≡ `dont`),
+  retains numbers, and expands CJK runs into unigrams plus overlapping bigrams;
+  the Porter stemmer now implements the standard measure conditions and
+  step 2/3/4 tables (validated against the reference vocabulary).
+- Unknown-field rejection: when `:fields` (the indexed field names) is passed
+  to `AshScylla.Search.search/4`, scoping a query to any other field returns
+  `{:error, {:unknown_field, name}}`.
+
+### Changed
+
+- `Storage.create_tables/2`, `drop_tables/2`, and the generated search
+  migration include the new per-field postings table; migration DDL and runtime
+  DDL are verified to match.
+- `AshScylla.Search.search/4` now actually forwards `:fetch_strategy` to the
+  planner (it was documented but ignored), and plumbs `:fields`,
+  `:prefix_expansion_limit`, and `:field_weights`.
+- The fan-out posting fetch binds `shard` as an explicit `smallint`, so it also
+  works through the unprepared fallback (previously a marshaling error on a
+  real database unless the prepared-statement cache was running).
+- Candidate intersection chunks its `post_id IN (...)` lists and runs every
+  chunk across all terms in one bounded-concurrency batch, so a rare term
+  with a large posting list no longer builds an unbounded CQL statement or
+  fetches serially.
+- The coverage gate is enforced in CI: 93% for the unit run by default,
+  raised to 95% for the combined unit+integration run via
+  `ASH_SCYLLA_COVERAGE_THRESHOLD`, with only test fixtures excluded so the
+  number measures production code. The suite also gained property-based
+  tests with `stream_data`.
+- Search documentation and `guides/USAGE_GUIDE.md` describe phrase semantics,
+  the new query syntax, field weights, and the upgrade path.
+
+### Fixed
+
+- **Keyset cursors are validated before use.** Cursor decoding now applies
+  Ash's keyset rules itself: the payload is size-capped
+  (`:ash, :max_keyset_byte_size`), compressed terms and embedded expressions
+  are rejected, every value is cast against its sorted field's type, and the
+  sort pairs must have the arity and shape the clause can express. A cursor
+  that fails any of these is answered with `Ash.Error.Page.InvalidKeyset`
+  instead of being decoded anyway or raising inside the decoder.
+- **A repository that has not been loaded yet no longer looks incapable.**
+  `fetch_all_rows/5` and `Resolution.repo_keyspace/1` called
+  `function_exported?/3` without loading the repo module first, so a read
+  could silently stop after the first server page and a configured keyspace
+  could be missed depending on what had been loaded earlier.
+- **`MigrationGenerator.take_snapshots/1` keeps its options as a keyword
+  list**, so they reach `generate/1` instead of being dropped by a struct
+  conversion.
+- **The schema diff actually removes attributes.** The removed-name filter
+  compared string column names against atoms (so nothing matched) and the
+  removed entries were emitted as bare atoms instead of `%{name: atom}` maps.
+
+### Breaking (search schema v4)
+
+- **Phrase semantics** change from unordered AND to ordered adjacency, and
+  **analyzer output changes** (diacritic folding, CJK units, apostrophe
+  handling, fuller stemming), so existing indexes are incompatible. Drop and
+  recreate the search tables (`AshScylla.Search.drop_tables/2` then
+  `create_tables/2`, or remove the search snapshot marker and re-run
+  `mix ash.codegen`), then re-index every document with the new analyzer. Old
+  tables are never altered in place; the index is derived data, so a full
+  rebuild is safe.
+
 ## [1.12.0]
 
 ### Added

@@ -52,7 +52,7 @@ defmodule AshScylla.DataLayer.Aggregates do
   @doc """
   The relationship types the grouped aggregate path serves.
   """
-  @spec supported_relationship_types() :: [:belongs_to | :has_many | :has_one]
+  @spec supported_relationship_types() :: [:belongs_to | :has_many | :has_one, ...]
   def supported_relationship_types, do: @supported_relationship_types
 
   @doc """

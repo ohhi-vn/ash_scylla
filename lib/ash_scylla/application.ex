@@ -25,7 +25,8 @@ defmodule AshScylla.Application do
 
   @impl Application
   def start(_type, _args) do
-    :ets.new(:ash_scylla_repo_cache, [:set, :public, :named_table, read_concurrency: true])
+    _ =
+      :ets.new(:ash_scylla_repo_cache, [:set, :public, :named_table, read_concurrency: true])
 
     children = []
 

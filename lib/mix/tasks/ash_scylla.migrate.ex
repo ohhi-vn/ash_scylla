@@ -298,7 +298,7 @@ defmodule Mix.Tasks.AshScylla.Migrate do
 
         if File.exists?(ex_file) do
           Mix.shell().info("  Loading repo from: #{ex_file}")
-          Code.compile_file(ex_file)
+          _ = Code.compile_file(ex_file)
           true
         else
           false
@@ -579,19 +579,20 @@ defmodule Mix.Tasks.AshScylla.Migrate do
         # The repo may already be connected (e.g. after a reset). If so,
         # reuse the existing connection rather than crashing on
         # {:error, {:already_started, _}}.
-        case AshScylla.Connection.get_conn(repo) do
-          nil ->
-            {:ok, _} =
-              AshScylla.Connection.start_link(
-                name: repo,
-                nodes: nodes,
-                keyspace: repo.keyspace(),
-                connect_timeout: 10_000
-              )
+        _ =
+          case AshScylla.Connection.get_conn(repo) do
+            nil ->
+              {:ok, _} =
+                AshScylla.Connection.start_link(
+                  name: repo,
+                  nodes: nodes,
+                  keyspace: repo.keyspace(),
+                  connect_timeout: 10_000
+                )
 
-          %AshScylla.Connection{} ->
-            :ok
-        end
+            %AshScylla.Connection{} ->
+              :ok
+          end
 
         results =
           Enum.map(resources, fn resource ->

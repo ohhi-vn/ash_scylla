@@ -15,10 +15,6 @@ defmodule AshScylla.DataLayer.AggregateTest do
   alias AshScylla.DataLayer
   alias AshScylla.DataLayer.QueryBuilder
 
-  import AshScylla.DataLayer.Types, only: [uuid_string_to_binary: 1]
-
-  defp uuid_bin(id), do: elem(uuid_string_to_binary(id), 1)
-
   # ---------------------------------------------------------------------------
   # Fake repo – pattern-matches aggregate CQL queries
   # ---------------------------------------------------------------------------

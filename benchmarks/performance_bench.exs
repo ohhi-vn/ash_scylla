@@ -19,8 +19,8 @@ defmodule AshScylla.Benchmarks.Performance do
       MIX_ENV=dev mix run benchmarks/performance_bench.exs
   """
 
-  alias AshScylla.DataLayer
   alias AshScylla.DataLayer.QueryBuilder
+  alias AshScylla.Query
 
   @table "bench_test"
 
@@ -60,9 +60,9 @@ defmodule AshScylla.Benchmarks.Performance do
         "filter_and" => fn -> bench_filter(:and) end,
         "filter_or" => fn -> bench_filter(:or) end
       },
-      time: 10,
-      memory_time: 2,
-      reduction_time: 2,
+      time: 2,
+      memory_time: 1,
+      reduction_time: 1,
       formatters: [
         Benchee.Formatters.Console,
         {Benchee.Formatters.HTML, file: "benchmarks/results/performance.html"}
@@ -73,14 +73,13 @@ defmodule AshScylla.Benchmarks.Performance do
   # ── SELECT query building ────────────────────────────────────────────────
 
   defp base_query do
-    %DataLayer{
+    %Query{
       resource: nil,
       repo: nil,
       table: @table,
       filters: [],
       sorts: [],
       limit: nil,
-      offset: nil,
       select: nil,
       tenant: nil,
       context: %{}

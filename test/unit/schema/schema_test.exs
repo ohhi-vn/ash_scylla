@@ -5,6 +5,9 @@ defmodule AshScylla.SchemaTest do
 
   describe "behaviour" do
     test "defines change/0 callback" do
+      # `function_exported?/3` does not load the module, so a test that runs
+      # before anything else touches SampleSchema would see it as absent.
+      assert Code.ensure_loaded?(SampleSchema)
       assert function_exported?(SampleSchema, :change, 0)
     end
 

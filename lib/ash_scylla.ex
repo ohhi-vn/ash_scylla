@@ -75,7 +75,9 @@ defmodule AshScylla do
     }
   end
 
-  @spec ensure_repo(term()) :: {:ok, module()} | {:error, term()}
+  @spec ensure_repo(term()) ::
+          {:ok, module()}
+          | {:error, {:invalid_repo, term()} | {:repo_not_loaded, atom()}}
   defp ensure_repo(repo) when is_atom(repo) do
     if Code.ensure_loaded?(repo) do
       {:ok, repo}
@@ -191,7 +193,9 @@ defmodule AshScylla do
   @spec check_connection?(keyword()) :: boolean()
   defp check_connection?(opts), do: Keyword.get(opts, :check_connection?, true)
 
-  @spec verify_connection(atom(), keyword()) :: {:ok, term()} | {:error, term()}
+  @spec verify_connection(atom(), keyword()) ::
+          {:ok, term()}
+          | {:error, :connection_query_returned_no_rows | {:connection_failed, term()}}
   defp verify_connection(conn_name, opts) do
     if check_connection?(opts) do
       verify_connection_query(conn_name)
@@ -211,7 +215,16 @@ defmodule AshScylla do
     end
   end
 
-  @spec verify_keyspace(atom(), String.t() | nil, keyword()) :: {:ok, map()} | {:error, term()}
+  @spec verify_keyspace(atom(), String.t() | nil, keyword()) ::
+          {:ok,
+           %{
+             :checked? => boolean(),
+             :exists? => true | nil,
+             :name => String.t() | nil
+           }}
+          | {:error,
+             {:keyspace_not_found, String.t()}
+             | {:keyspace_check_failed, String.t(), term()}}
   defp verify_keyspace(_conn_name, nil, _opts),
     do: {:ok, %{name: nil, checked?: false, exists?: nil}}
 
@@ -280,7 +293,15 @@ defmodule AshScylla do
   defp normalize_resource_reports(error), do: error
 
   @spec resource_report_without_connection(module(), String.t() | nil) ::
-          {:ok, map()} | {:error, term()}
+          {:ok,
+           %{
+             :checked? => false,
+             :exists? => nil,
+             :keyspace => String.t(),
+             :resource => atom(),
+             :table => String.t()
+           }}
+          | {:error, String.t() | {:invalid_keyspace, term()} | {:missing_keyspace, atom()}}
   defp resource_report_without_connection(resource, repo_keyspace) do
     with {:ok, keyspace} <- resource_keyspace(resource, repo_keyspace),
          {:ok, table} <- safe_source(resource) do
@@ -289,7 +310,16 @@ defmodule AshScylla do
     end
   end
 
-  @spec verify_resource(atom(), String.t() | nil, module()) :: {:ok, map()} | {:error, term()}
+  @spec verify_resource(atom(), String.t() | nil, module()) ::
+          {:ok,
+           %{
+             :checked? => true,
+             :exists? => true,
+             :keyspace => String.t(),
+             :resource => atom(),
+             :table => String.t()
+           }}
+          | {:error, String.t() | {atom(), term()}}
   defp verify_resource(conn_name, repo_keyspace, resource) do
     with {:ok, keyspace} <- resource_keyspace(resource, repo_keyspace),
          {:ok, table} <- safe_source(resource) do
@@ -396,7 +426,14 @@ defmodule AshScylla do
   @doc """
   Verifies a repo, raising if verification fails.
   """
-  @spec verify!(module(), keyword()) :: map() | no_return()
+  @spec verify!(module(), keyword()) :: %{
+          :connection => map(),
+          :keyspace => String.t() | nil,
+          :keyspace_report => map(),
+          :nodes => [any()],
+          :repo => atom(),
+          :resources => [any()]
+        }
   def verify!(repo, opts \\ []) do
     case verify(repo, opts) do
       {:ok, report} -> report
@@ -423,7 +460,7 @@ defmodule AshScylla do
 
       AshScylla.migrate(MyApp.Repo, dry_run: true)
   """
-  @spec migrate(module(), keyword()) :: :ok | {:error, term()}
+  @spec migrate(module(), keyword()) :: :ok | {:error, String.t()}
   def migrate(repo, opts \\ []) do
     AshScylla.Release.migrate(repo, [repo], opts)
   end

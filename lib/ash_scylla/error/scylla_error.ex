@@ -195,10 +195,9 @@ defmodule AshScylla.Error.ScyllaError do
     base_message = "[#{error.type}] #{error.message}"
 
     suggestion_text =
-      if error.suggestion do
-        "\nSuggestion: #{error.suggestion}"
-      else
-        ""
+      case error.suggestion do
+        suggestion when is_binary(suggestion) -> "\nSuggestion: " <> suggestion
+        _ -> ""
       end
 
     query_text =
@@ -286,7 +285,12 @@ defmodule AshScylla.Error.ScyllaError do
     {:fallback, reason}
   end
 
-  @spec connection_error_message(atom()) :: {String.t(), String.t()}
+  @spec connection_error_message(
+          :connection_closed
+          | :connection_refused
+          | :connection_timeout
+          | :host_unreachable
+        ) :: {String.t(), String.t()}
   defp connection_error_message(:connection_closed) do
     {"Connection to ScyllaDB was closed",
      "Check if ScyllaDB is running and network connectivity is available."}
@@ -376,19 +380,26 @@ defmodule AshScylla.Error.ScyllaError do
   @spec build_error(:schema_error, term(), atom(), map(), term()) :: t()
   defp build_error(:schema_error, reason, _category, details, error) do
     message =
-      if is_map(error) and Map.has_key?(error, :message) and error.message != "" do
-        "Schema error: #{error.message}"
-      else
-        "Schema error: #{format_reason(reason)}"
+      case error do
+        %{message: error_message} when is_binary(error_message) and error_message != "" ->
+          "Schema error: #{error_message}"
+
+        _ ->
+          "Schema error: #{format_reason(reason)}"
       end
 
     # Try to detect table-not-found from the error message even when reason is a generic atom
     details =
-      if is_map(error) and is_binary(error.message) and
-           String.contains?(error.message, "unconfigured table") do
-        Map.put(details, :type, :table_not_found)
-      else
-        details
+      case error do
+        %{message: error_message} when is_binary(error_message) ->
+          if String.contains?(error_message, "unconfigured table") do
+            Map.put(details, :type, :table_not_found)
+          else
+            details
+          end
+
+        _ ->
+          details
       end
 
     %ScyllaError{

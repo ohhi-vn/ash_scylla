@@ -501,12 +501,14 @@ AshScylla includes a built-in inverted-index search engine (`AshScylla.Search`) 
 
 ### Architecture
 
-The search engine stores analyzed terms in two tables:
+The search engine stores analyzed terms in four tables:
 
 | Table | Purpose |
 |-------|---------|
-| `search_post_terms` | Inverted index mapping `(term, shard)` → post_id + term frequency |
-| `search_post_fields` | Raw term sets per post/field for diff-based updates |
+| `search_post_terms` | Inverted index mapping `(term, shard)` → post_id + document-level term frequency (phrase bigrams included) |
+| `search_post_field_terms` | Per-field inverted index `(field, term, shard)` → post_id + field term frequency, used for field-scoped queries and field weights |
+| `search_post_fields` | Raw term/frequency maps per post/field for diff-based updates |
+| `search_doc_stats` | Document statistics: total documents, per-term document frequency, per-document lengths (also the vocabulary used by prefix expansion) |
 
 Terms are sharded across 16 partitions to prevent hotspot partitions for common words.
 
@@ -577,9 +579,20 @@ AshScylla.Search.delete(MyApp.Repo, "my_keyspace", post_id)
 # Exclusion prefix — same as NOT
 {:ok, page} = AshScylla.Search.search(repo, keyspace, "phoenix -framework")
 
-# Phrase search — matches documents containing all analyzed words of the
-# phrase (unordered; the index does not store token positions)
+# Phrase search — the words must be adjacent and in order within a field
 {:ok, page} = AshScylla.Search.search(repo, keyspace, ~s("phoenix framework"))
+
+# Prefix search — expands to every indexed term starting with the prefix
+{:ok, page} = AshScylla.Search.search(repo, keyspace, "elix*")
+
+# Field-scoped term and phrase
+{:ok, page} = AshScylla.Search.search(repo, keyspace, "title:elixir")
+{:ok, page} = AshScylla.Search.search(repo, keyspace, ~s(title:"web framework"))
+
+# Parenthesized grouping; NOT / - can negate a phrase or a whole group
+{:ok, page} = AshScylla.Search.search(repo, keyspace, "(elixir OR erlang) AND beam")
+{:ok, page} = AshScylla.Search.search(repo, keyspace, ~s(elixir NOT "web framework"))
+{:ok, page} = AshScylla.Search.search(repo, keyspace, "elixir -(java OR scala)")
 
 # Bang variant (raises on error)
 page = AshScylla.Search.search!(repo, keyspace, "phoenix")
@@ -592,6 +605,8 @@ Error reasons returned by `search/4`:
 | `:empty_query` | The query string is blank |
 | `:missing_positive_term` | No searchable positive terms remain after analysis (only stop words or only exclusions) |
 | `:invalid_num_shards` | The `:num_shards` option is less than 1 |
+| `{:unknown_field, name}` | A `field:` scope names a field outside the caller-supplied `:fields` |
+| `{:prefix_expansion_limit, prefix, limit}` | A prefix term matches more vocabulary terms than `:prefix_expansion_limit` allows |
 
 ### Search Options
 
@@ -606,6 +621,10 @@ Error reasons returned by `search/4`:
 | `:doc_lengths` | `%{}` | `%{post_id => length}` for exact BM25 length normalization |
 | `:num_shards` | `16` | Shards per term partition (must match indexing-time layout) |
 | `:analyzer_opts` | `[]` | Passed to the analyzer (`stem`, `remove_stop_words`, `min_length`) |
+| `:fetch_strategy` | `:multi_partition` | Posting fetch execution: `:multi_partition` or `:fan_out` (identical results, different round-trip shape) |
+| `:field_weights` | `%{}` | `%{field => weight}` multiplying each field's term frequencies during scoring; unlisted fields weigh 1.0, weight 0 removes a field's contribution |
+| `:fields` | unset | Indexed field names; when given, scoping to any other field fails with `{:unknown_field, name}` |
+| `:prefix_expansion_limit` | `128` | Maximum vocabulary terms a prefix may expand to; exceeding it fails explicitly instead of returning partial results |
 
 ### Ranking Strategies
 
@@ -633,11 +652,15 @@ AshScylla.Search.search(repo, keyspace, "distributed web",
 
 ### Text Analysis Pipeline
 
-The default analysis pipeline:
+The default analysis pipeline (applied identically at index and query time):
 
 ```
-Document → Tokenizer → Lowercase → NFC Normalize → Stop Words → Stemmer → Index
+Document → Tokenizer → Lowercase + diacritic folding → Stop Words → Porter Stemmer → Index
 ```
+
+The tokenizer keeps internal apostrophes (`don't` analyzes like `dont`), splits
+hyphens, retains numbers, and expands CJK runs into unigrams plus overlapping
+bigrams so CJK text is searchable without word segmentation.
 
 ```elixir
 # Analyze text manually to see terms
@@ -683,12 +706,25 @@ end
 -- Inverted index (sharded to prevent hotspot partitions).
 -- Postings are stored at DOCUMENT level: one row per (term, post) with the
 -- term's total frequency across all fields — queries fetch Fx fewer rows.
+-- Synthetic phrase bigrams (adjacent token pairs joined by U+001F) live here
+-- too, so phrase queries require adjacency without storing positions.
 CREATE TABLE search_post_terms (
   term text,
   shard smallint,
   post_id uuid,
   tf smallint,
   PRIMARY KEY ((term, shard), post_id)
+);
+
+-- Per-field inverted index: only consulted for field-scoped queries and
+-- field-weighted scoring.
+CREATE TABLE search_post_field_terms (
+  field text,
+  term text,
+  shard smallint,
+  post_id uuid,
+  tf smallint,
+  PRIMARY KEY ((field, term, shard), post_id)
 );
 
 -- Stored per-field term/frequency maps for diff-based updates
@@ -698,13 +734,25 @@ CREATE TABLE search_post_fields (
   terms map<text, smallint>,
   PRIMARY KEY (post_id, field)
 );
+
+-- Document statistics: ("global", "total_docs"), ("term", term) document
+-- frequencies, and ("doc", post_id) lengths. Counter rows only.
+CREATE TABLE search_doc_stats (
+  scope text,
+  key text,
+  count counter,
+  PRIMARY KEY (scope, key)
+);
 ```
 
-> **Upgrading from versions before the document-level postings change:** the
-> terms table previously stored one row per `(term, post, field)` and used a
-> positional integer `field` column before that. Drop and recreate both tables
-> (`AshScylla.Search.drop_tables/2` then `create_tables/2`) and re-index your
-> documents — the index is derived data.
+> **Upgrading from versions before the phrase/field postings change
+> (BREAKING):** phrase queries now require adjacency, the analyzer folds
+> diacritics and tokenizes CJK differently, and a per-field postings table was
+> added. Old search tables are never altered in place. Drop and recreate the
+> search tables (`AshScylla.Search.drop_tables/2` then `create_tables/2`, or run
+> the regenerated `mix ash.codegen` migration), then re-index every document
+> with the new analyzer. Mixed old/new indexes will silently miss matches.
+> The index is derived data, so a full rebuild is safe.
 
 ### Performance Characteristics
 

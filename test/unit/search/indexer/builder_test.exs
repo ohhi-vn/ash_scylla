@@ -53,6 +53,17 @@ defmodule AshScylla.Search.Indexer.BuilderTest do
       assert cql =~ "'body', {'elixir': 3}"
     end
 
+    test "writes per-field postings alongside document-level ones" do
+      fields = %{"title" => [{"elixir", 2}, {"phoenix", 1}]}
+
+      assert Builder.index(CaptureRepo, "ks", @uuid, fields) == :ok
+      assert_received {:cql, cql}
+
+      assert cql =~ "search_post_field_terms"
+      assert cql =~ ~r/'title', 'elixir', \d+, #{@uuid}, 2/
+      assert cql =~ ~r/'title', 'phoenix', \d+, #{@uuid}, 1/
+    end
+
     test "skips empty field maps in the fields table" do
       assert Builder.index(CaptureRepo, "ks", @uuid, %{"empty" => [], "title" => [{"hi", 1}]}) ==
                :ok
@@ -75,6 +86,22 @@ defmodule AshScylla.Search.Indexer.BuilderTest do
     test "returns {:error, :batch_too_large} for oversized batches" do
       huge = [{String.duplicate("a", 600_000), 1}, {String.duplicate("b", 600_000), 1}]
       assert Builder.build_postings_batch_cql("ks", @uuid, huge) == {:error, :batch_too_large}
+    end
+  end
+
+  describe "build_field_postings_batch_cql/3" do
+    test "builds a per-field postings batch" do
+      {:ok, cql} =
+        Builder.build_field_postings_batch_cql("ks", @uuid, %{"title" => [{"run", 2}]})
+
+      assert cql =~ "BEGIN UNLOGGED BATCH"
+      assert cql =~ "search_post_field_terms"
+      assert cql =~ ~r/'title', 'run', \d+, #{@uuid}, 2/
+      refute cql =~ "search_post_fields"
+    end
+
+    test "returns nil when there is nothing to write" do
+      assert Builder.build_field_postings_batch_cql("ks", @uuid, %{}) == {:ok, nil}
     end
   end
 

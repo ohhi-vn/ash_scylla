@@ -12,8 +12,8 @@ defmodule AshScylla.Benchmarks.Workload do
   - Multi-tenant scenarios
   """
 
-  alias AshScylla.DataLayer
   alias AshScylla.DataLayer.QueryBuilder
+  alias AshScylla.Query
 
   @table "bench_workload"
 
@@ -36,9 +36,9 @@ defmodule AshScylla.Benchmarks.Workload do
         "multitenant_queries_10" => fn -> bench_multitenant_queries(10) end,
         "multitenant_queries_50" => fn -> bench_multitenant_queries(50) end
       },
-      time: 10,
-      memory_time: 2,
-      reduction_time: 2,
+      time: 2,
+      memory_time: 1,
+      reduction_time: 1,
       formatters: [
         Benchee.Formatters.Console,
         {Benchee.Formatters.HTML, file: "benchmarks/results/workload.html"}
@@ -52,14 +52,13 @@ defmodule AshScylla.Benchmarks.Workload do
     tasks =
       Enum.map(1..concurrency, fn i ->
         Task.async(fn ->
-          query = %DataLayer{
+          query = %Query{
             resource: nil,
             repo: nil,
             table: @table,
             filters: [%{operator: :eq, left: %{name: :id}, right: %{value: "uuid-#{i}"}}],
             sorts: [],
             limit: nil,
-            offset: nil,
             select: nil,
             tenant: nil,
             context: %{}
@@ -76,14 +75,13 @@ defmodule AshScylla.Benchmarks.Workload do
     tasks =
       Enum.map(1..concurrency, fn i ->
         Task.async(fn ->
-          query = %DataLayer{
+          query = %Query{
             resource: nil,
             repo: nil,
             table: @table,
             filters: [%{operator: :eq, left: %{name: :id}, right: %{value: "uuid-#{i}"}}],
             sorts: [],
             limit: nil,
-            offset: nil,
             select: nil,
             tenant: nil,
             context: %{}
@@ -106,14 +104,13 @@ defmodule AshScylla.Benchmarks.Workload do
       Enum.map(1..total, fn i ->
         Task.async(fn ->
           if i <= reads do
-            query = %DataLayer{
+            query = %Query{
               resource: nil,
               repo: nil,
               table: @table,
               filters: [%{operator: :eq, left: %{name: :id}, right: %{value: "uuid-#{i}"}}],
               sorts: [],
               limit: nil,
-              offset: nil,
               select: nil,
               tenant: nil,
               context: %{}
@@ -122,7 +119,7 @@ defmodule AshScylla.Benchmarks.Workload do
             QueryBuilder.build_optimized_query(query)
           else
             # Simulate write-path: build a SELECT + WHERE filter query
-            query = %DataLayer{
+            query = %Query{
               resource: nil,
               repo: nil,
               table: @table,
@@ -132,7 +129,6 @@ defmodule AshScylla.Benchmarks.Workload do
               ],
               sorts: [],
               limit: 1,
-              offset: nil,
               select: [:id],
               tenant: nil,
               context: %{}
@@ -150,14 +146,13 @@ defmodule AshScylla.Benchmarks.Workload do
 
   defp bench_sequential_reads(count) do
     Enum.each(1..count, fn i ->
-      query = %DataLayer{
+      query = %Query{
         resource: nil,
         repo: nil,
         table: @table,
         filters: [%{operator: :eq, left: %{name: :id}, right: %{value: "uuid-#{i}"}}],
         sorts: [],
         limit: nil,
-        offset: nil,
         select: nil,
         tenant: nil,
         context: %{}
@@ -169,14 +164,13 @@ defmodule AshScylla.Benchmarks.Workload do
 
   defp bench_sequential_writes(count) do
     Enum.each(1..count, fn i ->
-      query = %DataLayer{
+      query = %Query{
         resource: nil,
         repo: nil,
         table: @table,
         filters: [%{operator: :eq, left: %{name: :id}, right: %{value: "uuid-#{i}"}}],
         sorts: [],
         limit: nil,
-        offset: nil,
         select: nil,
         tenant: nil,
         context: %{}
@@ -192,7 +186,7 @@ defmodule AshScylla.Benchmarks.Workload do
     tasks =
       Enum.map(1..tenant_count, fn i ->
         Task.async(fn ->
-          query = %DataLayer{
+          query = %Query{
             resource: nil,
             repo: nil,
             table: @table,
@@ -202,7 +196,6 @@ defmodule AshScylla.Benchmarks.Workload do
             ],
             sorts: [],
             limit: 100,
-            offset: nil,
             select: nil,
             tenant: nil,
             context: %{}

@@ -32,6 +32,25 @@ defmodule AshScylla.Search.Analyzer.NormalizerTest do
     test "preserves inner punctuation" do
       assert Normalizer.normalize_term("hello-world") == "hello-world"
     end
+
+    test "folds diacritics to the base letter" do
+      assert Normalizer.normalize_term("café") == "cafe"
+      assert Normalizer.normalize_term("naïve") == "naive"
+      assert Normalizer.normalize_term("Über") == "uber"
+    end
+
+    test "treats composed and decomposed spellings as the same term" do
+      composed = Normalizer.normalize_term("café")
+      decomposed = Normalizer.normalize_term("cafe\u0301")
+
+      assert composed == decomposed
+      assert composed == "cafe"
+    end
+
+    test "removes internal apostrophes" do
+      assert Normalizer.normalize_term("don't") == "dont"
+      assert Normalizer.normalize_term("can’t") == "cant"
+    end
   end
 
   describe "normalize_terms/1" do

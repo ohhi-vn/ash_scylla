@@ -355,6 +355,6 @@ defmodule AshScylla.PreparedStatementCache do
 
   Exposed for testing.
   """
-  @spec max_cache_size() :: non_neg_integer()
+  @spec max_cache_size() :: 10_000
   def max_cache_size, do: @max_cache_size
 end

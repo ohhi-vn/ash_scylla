@@ -67,36 +67,16 @@ case :ets.info(:ash_scylla_repo_cache) do
 end
 
 # Load test support files
-Code.require_file("test/support/test_repo.ex")
-Code.require_file("test/support/second_test_repo.ex")
-
-# ScyllaContainer module is always loaded (pure module, no side effects at load time)
-Code.require_file("test/support/scylla_container.ex")
-
-Code.require_file("test/support/container_engine.ex")
-Code.require_file("test/support/schema_fixtures.ex")
-
 # Probe whether a database is reachable *before* any test module is loaded.
 #
 # The database-backed test files carry a dynamic `:skip` tag whose value is
 # evaluated when the module is loaded, which happens after this file has run.
 # Probing here means the cost is paid once and the result is available to
 # every test module.
+#
+# Support modules and resource definitions are compiled by Mix through
+# `elixirc_paths/1` (`test/support` in :test), so they must not be loaded a
+# second time with `Code.require_file/1`.
 AshScylla.Test.Database.warmup!()
-
-# Load test resource definitions (must be before ExUnit.start so protocols are consolidated)
-Code.require_file("test/support/test_resource.ex")
-Code.require_file("test/support/test_resource_with_indexes.ex")
-Code.require_file("test/support/test_resource_composite_pk.ex")
-Code.require_file("test/support/paged_read_resource.ex")
-Code.require_file("test/support/timeout_resource.ex")
-Code.require_file("test/support/aggregate_resource.ex")
-Code.require_file("test/support/tenant_resource.ex")
-Code.require_file("test/support/ttl_resource.ex")
-Code.require_file("test/support/test_domain.ex")
-Code.require_file("test/support/second_test_domain_resource.ex")
-Code.require_file("test/support/second_test_domain_repo_backed_resource.ex")
-Code.require_file("test/support/second_test_domain.ex")
-Code.require_file("test/support/third_test_domain.ex")
 
 ExUnit.start(max_cases: 4)

@@ -13,6 +13,17 @@ defmodule AshScylla.DataLayerTypeMappingTest do
   alias AshScylla.TestResourceCompositePK
   alias AshScylla.TestResourceNoKeyspace
 
+  # Routes a value through a `term()`-typed helper so calls to the deprecated
+  # `DataLayer.ash_type_to_cql/1` (whose delegation these tests pin) do not
+  # raise deprecation warnings at compile time.
+  @spec as_term(term()) :: term()
+  defp as_term(value), do: value
+
+  defp deprecated_ash_type_to_cql(type) do
+    data_layer = as_term(DataLayer)
+    data_layer.ash_type_to_cql(type)
+  end
+
   defmodule FakeRepoShim do
     @moduledoc false
     def query(_query, _params, _opts \\ []), do: {:error, :unused}
@@ -91,26 +102,16 @@ defmodule AshScylla.DataLayerTypeMappingTest do
     end
   end
 
+  # Stand-in for a resource whose Ash multitenancy strategy is `:attribute`
+  # without a configured attribute. A real Ash resource cannot declare that
+  # combination (its verifier rejects it), so this implements the minimal DSL
+  # surface `DataLayer.set_tenant/3` reads for the fallback path.
   defmodule AttributeMultitenantNoAttrResource do
-    use Ash.Resource,
-      domain: nil,
-      data_layer: AshScylla.DataLayer
+    @moduledoc false
+    def __ash_scylla__(:multitenancy), do: %{strategy: :attribute}
+    def __ash_scylla__(_key), do: nil
 
-    import AshScylla.DataLayer.Dsl, only: [scylla: 1]
-
-    scylla do
-      repo(AshScylla.TestRepo)
-      table("dl_mt_attr_none")
-      keyspace("type_mapping_ks")
-    end
-
-    multitenancy do
-      strategy(:attribute)
-    end
-
-    attributes do
-      uuid_primary_key(:id)
-    end
+    def fetch_opt(_path, _key), do: :error
   end
 
   defmodule BaseFilteredResource do
@@ -137,57 +138,57 @@ defmodule AshScylla.DataLayerTypeMappingTest do
 
   describe "ash_type_to_cql/1" do
     test "module-based types" do
-      assert DataLayer.ash_type_to_cql(Ash.Type.UUID) == "uuid"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Integer) == "bigint"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Float) == "double"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Boolean) == "boolean"
-      assert DataLayer.ash_type_to_cql(Ash.Type.String) == "text"
-      assert DataLayer.ash_type_to_cql(Ash.Type.DateTime) == "timestamp"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Date) == "date"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Time) == "time"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Decimal) == "decimal"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Atom) == "text"
-      assert DataLayer.ash_type_to_cql(Ash.Type.CiString) == "text"
-      assert DataLayer.ash_type_to_cql(Ash.Type.Binary) == "blob"
+      assert deprecated_ash_type_to_cql(Ash.Type.UUID) == "uuid"
+      assert deprecated_ash_type_to_cql(Ash.Type.Integer) == "bigint"
+      assert deprecated_ash_type_to_cql(Ash.Type.Float) == "double"
+      assert deprecated_ash_type_to_cql(Ash.Type.Boolean) == "boolean"
+      assert deprecated_ash_type_to_cql(Ash.Type.String) == "text"
+      assert deprecated_ash_type_to_cql(Ash.Type.DateTime) == "timestamp"
+      assert deprecated_ash_type_to_cql(Ash.Type.Date) == "date"
+      assert deprecated_ash_type_to_cql(Ash.Type.Time) == "time"
+      assert deprecated_ash_type_to_cql(Ash.Type.Decimal) == "decimal"
+      assert deprecated_ash_type_to_cql(Ash.Type.Atom) == "text"
+      assert deprecated_ash_type_to_cql(Ash.Type.CiString) == "text"
+      assert deprecated_ash_type_to_cql(Ash.Type.Binary) == "blob"
     end
 
     test "atom short names" do
-      assert DataLayer.ash_type_to_cql(:uuid) == "uuid"
-      assert DataLayer.ash_type_to_cql(:uuid_v7) == "uuid"
-      assert DataLayer.ash_type_to_cql(:integer) == "bigint"
-      assert DataLayer.ash_type_to_cql(:float) == "double"
-      assert DataLayer.ash_type_to_cql(:double) == "double"
-      assert DataLayer.ash_type_to_cql(:boolean) == "boolean"
-      assert DataLayer.ash_type_to_cql(:string) == "text"
-      assert DataLayer.ash_type_to_cql(:text) == "text"
-      assert DataLayer.ash_type_to_cql(:utc_datetime) == "timestamp"
-      assert DataLayer.ash_type_to_cql(:utc_datetime_usec) == "timestamp"
-      assert DataLayer.ash_type_to_cql(:naive_datetime) == "timestamp"
-      assert DataLayer.ash_type_to_cql(:naive_datetime_usec) == "timestamp"
-      assert DataLayer.ash_type_to_cql(:timestamp) == "timestamp"
-      assert DataLayer.ash_type_to_cql(:date) == "date"
-      assert DataLayer.ash_type_to_cql(:time) == "time"
-      assert DataLayer.ash_type_to_cql(:time_usec) == "time"
-      assert DataLayer.ash_type_to_cql(:decimal) == "decimal"
-      assert DataLayer.ash_type_to_cql(:binary) == "blob"
-      assert DataLayer.ash_type_to_cql(:duration) == "duration"
-      assert DataLayer.ash_type_to_cql(:ci_string) == "text"
-      assert DataLayer.ash_type_to_cql(:atom) == "text"
+      assert deprecated_ash_type_to_cql(:uuid) == "uuid"
+      assert deprecated_ash_type_to_cql(:uuid_v7) == "uuid"
+      assert deprecated_ash_type_to_cql(:integer) == "bigint"
+      assert deprecated_ash_type_to_cql(:float) == "double"
+      assert deprecated_ash_type_to_cql(:double) == "double"
+      assert deprecated_ash_type_to_cql(:boolean) == "boolean"
+      assert deprecated_ash_type_to_cql(:string) == "text"
+      assert deprecated_ash_type_to_cql(:text) == "text"
+      assert deprecated_ash_type_to_cql(:utc_datetime) == "timestamp"
+      assert deprecated_ash_type_to_cql(:utc_datetime_usec) == "timestamp"
+      assert deprecated_ash_type_to_cql(:naive_datetime) == "timestamp"
+      assert deprecated_ash_type_to_cql(:naive_datetime_usec) == "timestamp"
+      assert deprecated_ash_type_to_cql(:timestamp) == "timestamp"
+      assert deprecated_ash_type_to_cql(:date) == "date"
+      assert deprecated_ash_type_to_cql(:time) == "time"
+      assert deprecated_ash_type_to_cql(:time_usec) == "time"
+      assert deprecated_ash_type_to_cql(:decimal) == "decimal"
+      assert deprecated_ash_type_to_cql(:binary) == "blob"
+      assert deprecated_ash_type_to_cql(:duration) == "duration"
+      assert deprecated_ash_type_to_cql(:ci_string) == "text"
+      assert deprecated_ash_type_to_cql(:atom) == "text"
     end
 
     test "collection and parameterized types" do
-      assert DataLayer.ash_type_to_cql(:list) == "list<text>"
-      assert DataLayer.ash_type_to_cql(:map) == "map<text, text>"
-      assert DataLayer.ash_type_to_cql(:set) == "set<text>"
-      assert DataLayer.ash_type_to_cql({:array, :uuid}) == "list<uuid>"
-      assert DataLayer.ash_type_to_cql({:set, :integer}) == "set<bigint>"
-      assert DataLayer.ash_type_to_cql({:map, :string, :uuid}) == "map<text, uuid>"
-      assert DataLayer.ash_type_to_cql({:tuple, [:uuid, :integer]}) == "tuple<uuid, bigint>"
+      assert deprecated_ash_type_to_cql(:list) == "list<text>"
+      assert deprecated_ash_type_to_cql(:map) == "map<text, text>"
+      assert deprecated_ash_type_to_cql(:set) == "set<text>"
+      assert deprecated_ash_type_to_cql({:array, :uuid}) == "list<uuid>"
+      assert deprecated_ash_type_to_cql({:set, :integer}) == "set<bigint>"
+      assert deprecated_ash_type_to_cql({:map, :string, :uuid}) == "map<text, uuid>"
+      assert deprecated_ash_type_to_cql({:tuple, [:uuid, :integer]}) == "tuple<uuid, bigint>"
     end
 
     test "unknown types fall back to text" do
-      assert DataLayer.ash_type_to_cql(:definitely_not_a_type) == "text"
-      assert DataLayer.ash_type_to_cql({:weird, :shape}) == "text"
+      assert deprecated_ash_type_to_cql(:definitely_not_a_type) == "text"
+      assert deprecated_ash_type_to_cql({:weird, :shape}) == "text"
     end
   end
 

@@ -1,0 +1,75 @@
+# Coverage baseline (recorded 2026-12-20 09:10)
+
+```
+| Percentage | Module                                    |
+|------------|-------------------------------------------|
+|     26.70% | Mix.Tasks.AshScylla.Reset                 |
+|     76.00% | AshScylla.DataLayer.Keyset                |
+|     77.83% | AshScylla.DataLayer.Dsl                   |
+|     80.39% | AshScylla                                 |
+|     82.76% | Mix.Tasks.AshScylla.Setup                 |
+|     83.09% | AshScylla.Connection                      |
+|     83.85% | AshScylla.DataLayer.Aggregates            |
+|     83.87% | AshScylla.DataLayer.Resolution            |
+|     83.99% | AshScylla.MigrationGenerator              |
+|     84.23% | AshScylla.Search.Query.Planner            |
+|     85.00% | AshScylla.DataLayer                       |
+|     85.53% | AshScylla.MixHelpers                      |
+|     86.59% | AshScylla.PreparedStatementCache          |
+|     86.84% | AshScylla.ResourceGenerator               |
+|     88.51% | AshScylla.Search.Query.Parser             |
+|     88.81% | AshScylla.DataLayer.SchemaMigration       |
+|     89.37% | Mix.Tasks.AshScylla.Migrate               |
+|     90.16% | AshScylla.Search                          |
+|     90.28% | AshScylla.DataLayer.FilterValidator       |
+|     90.50% | AshScylla.DataLayer.QueryBuilder          |
+|     90.72% | AshScylla.Error.ScyllaError               |
+|     92.31% | AshScylla.Schema                          |
+|     92.31% | Mix.Tasks.AshScylla.GenerateMigrations    |
+|     92.65% | AshScylla.DataLayer.Types                 |
+|     93.10% | AshScylla.Release                         |
+|     93.97% | AshScylla.Migration                       |
+|     94.12% | AshScylla.DataLayer.SchemaUtils           |
+|     94.44% | AshScylla.Search.Indexer.Updater          |
+|     94.74% | AshScylla.Search.Analyzer.Tokenizer       |
+|     96.30% | AshScylla.Search.Storage                  |
+|     96.43% | AshScylla.Migrator                        |
+|     96.43% | AshScylla.SchemaLoader                    |
+|     96.92% | AshScylla.Extension                       |
+|     97.06% | AshScylla.Search.Indexer.Deleter          |
+|     97.78% | AshScylla.DataLayer.Compression           |
+|     97.78% | AshScylla.Search.Query.Ranking            |
+|     98.00% | AshScylla.Search.Indexer.Builder          |
+|     98.48% | AshScylla.DataLayer.Batch                 |
+|     98.82% | AshScylla.Search.Analyzer.Stemmer         |
+|    100.00% | AshScylla.Application                     |
+|    100.00% | AshScylla.DataLayer.Collection            |
+|    100.00% | AshScylla.DataLayer.MaterializedView      |
+|    100.00% | AshScylla.DataLayer.Pagination            |
+|    100.00% | AshScylla.DataLayer.QueryOptimizer        |
+|    100.00% | AshScylla.DataLayer.SecondaryIndex        |
+|    100.00% | AshScylla.DataLayer.Udt                   |
+|    100.00% | AshScylla.Error                           |
+|    100.00% | AshScylla.Identifier                      |
+|    100.00% | AshScylla.Query                           |
+|    100.00% | AshScylla.Repo                            |
+|    100.00% | AshScylla.Schema.Resource                 |
+|    100.00% | AshScylla.Search.Analyzer                 |
+|    100.00% | AshScylla.Search.Analyzer.Normalizer      |
+|    100.00% | AshScylla.Search.Analyzer.StopWords       |
+|    100.00% | AshScylla.Search.DocStats                 |
+|    100.00% | AshScylla.Search.Indexer                  |
+|    100.00% | AshScylla.Search.Query.BooleanEngine      |
+|    100.00% | AshScylla.Search.Query.Paginator          |
+|    100.00% | AshScylla.Search.Query.Parser.FieldScoped |
+|    100.00% | AshScylla.Search.Query.Parser.Group       |
+|    100.00% | AshScylla.Search.Query.Parser.NotExpr     |
+|    100.00% | AshScylla.Search.Query.Parser.Phrase      |
+|    100.00% | AshScylla.Search.Query.Parser.Prefix      |
+|    100.00% | AshScylla.Search.Query.Parser.Term        |
+|    100.00% | AshScylla.Telemetry                       |
+|    100.00% | Mix.Tasks.AshScylla.Gen.Repo              |
+|    100.00% | Mix.Tasks.AshScylla.NewTemplate           |
+|------------|-------------------------------------------|
+|     87.10% | Total                                     |
+```

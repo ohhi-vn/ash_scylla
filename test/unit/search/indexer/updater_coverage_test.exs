@@ -1,5 +1,5 @@
 defmodule AshScylla.Search.Indexer.UpdaterCoverageTest do
-  @moduledoc "Covers write_fields/4 error propagation in apply_diff/6."
+  @moduledoc "Covers write_fields/4 error propagation in apply_diff/7."
   use ExUnit.Case, async: true
 
   alias AshScylla.Search.Indexer.Updater
@@ -15,9 +15,15 @@ defmodule AshScylla.Search.Indexer.UpdaterCoverageTest do
     end
   end
 
-  test "apply_diff/6 returns the error from a failing field-row statement" do
-    assert Updater.apply_diff(Src2FieldsWriteFailRepo, "ks", @uuid, [], [], %{
-             "title" => [{"elixir", 1}]
-           }) == {:error, :fields_write_fail}
+  test "apply_diff/7 returns the error from a failing field-row statement" do
+    assert Updater.apply_diff(
+             Src2FieldsWriteFailRepo,
+             "ks",
+             @uuid,
+             [],
+             [],
+             %{"title" => [{"elixir", 1}]},
+             %{}
+           ) == {:error, :fields_write_fail}
   end
 end

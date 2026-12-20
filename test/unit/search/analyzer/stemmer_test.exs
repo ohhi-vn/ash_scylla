@@ -57,4 +57,74 @@ defmodule AshScylla.Search.Analyzer.StemmerTest do
       assert length(result) <= 3
     end
   end
+
+  describe "Porter reference examples" do
+    # Final stems from Martin Porter's published vocabulary/output pairs
+    # (tartarus.org/martin/PorterStemmer). Words whose reference stem differs
+    # only because of the documented -er extension are excluded.
+    @reference [
+      # step 1a: plurals
+      {"cats", "cat"},
+      {"blesses", "bless"},
+      {"abilities", "abil"},
+      # step 1b: -ed / -ing, with the post-processing fixes
+      {"abandoned", "abandon"},
+      {"abetting", "abet"},
+      {"tanned", "tan"},
+      {"aboding", "abod"},
+      # step 1c: -y
+      {"happy", "happi"},
+      {"sky", "sky"},
+      {"abbey", "abbei"},
+      # step 2: double suffixes
+      {"rational", "ration"},
+      {"alligator", "allig"},
+      {"bashfulness", "bash"},
+      # step 3: -icate / -ical / -ness
+      {"certificate", "certif"},
+      {"comical", "comic"},
+      {"aptness", "apt"},
+      # step 4: deletion suffixes, including -ion after s/t
+      {"abatement", "abat"},
+      {"abruption", "abrupt"},
+      {"barbarism", "barbar"},
+      {"abortive", "abort"},
+      {"anatomize", "anatom"},
+      {"defensible", "defens"},
+      {"dependent", "depend"},
+      {"adoption", "adopt"},
+      # step 5: final -e and double -l
+      {"abase", "abas"},
+      {"rate", "rate"},
+      {"cease", "ceas"},
+      {"controlling", "control"},
+      {"rolling", "roll"}
+    ]
+
+    for {word, stem} <- @reference do
+      test "#{word} stems to #{stem}" do
+        assert Stemmer.stem(unquote(word)) == unquote(stem)
+      end
+    end
+
+    test "applies the standard step 2 logi rule" do
+      assert Stemmer.stem("analogi") == "analog"
+    end
+
+    test "applies the standard step 2 ization rule" do
+      assert Stemmer.stem("vietnamization") == "vietnam"
+    end
+
+    test "documented -er extension conflates agent nouns with their verb" do
+      assert Stemmer.stem("runner") == "run"
+    end
+  end
+
+  describe "non-English terms" do
+    test "pass through unstemmed" do
+      assert Stemmer.stem("日本語") == "日本語"
+      assert Stemmer.stem("привет") == "привет"
+      assert Stemmer.stem("مرحبا") == "مرحبا"
+    end
+  end
 end

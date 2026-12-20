@@ -368,7 +368,8 @@ mix test --exclude integration --cover      # Unit tests + coverage report
 
 # ── Code Quality ─────────────────────────────────────────────────────────────
 mix format --check-formatted                # Check formatting
-mix credo --strict                          # Static analysis
+mix credo --strict                          # Static analysis (lib/)
+mix credo --strict -C tests                 # Static analysis (test/)
 mix dialyzer                                # Type checking
 mix quality                                 # All three above
 

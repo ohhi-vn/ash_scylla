@@ -47,7 +47,7 @@ defmodule AshScylla.Search.Query.PlannerFanOutTest do
           rows = Enum.flat_map(0..2, &rows(term, &1))
           {:ok, %{rows: rows}}
 
-        [term, shard] when is_integer(shard) ->
+        [term, {"smallint", shard}] ->
           assert cql =~ "shard = ?"
           {:ok, %{rows: rows(term, shard)}}
       end

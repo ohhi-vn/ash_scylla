@@ -7,6 +7,9 @@ defmodule AshScylla.Search.Storage do
 
     * `search_post_terms` — inverted index mapping `(term, shard, post_id)` to
       the term's total frequency within the document (summed across fields)
+    * `search_post_field_terms` — per-field inverted index mapping
+      `(field, term, shard, post_id)` to the term's frequency within that field;
+      used by field-scoped queries and field-weighted scoring
     * `search_post_fields` — per-field term/frequency maps used to compute
       diff-based updates
     * `search_doc_stats` — document statistics maintained at index time: total
@@ -14,9 +17,10 @@ defmodule AshScylla.Search.Storage do
       lengths (used by rarest-first candidate intersection and TF-IDF/BM25
       ranking)
 
-  Postings are stored at **document level**: one row per `(term, post_id)`.
-  Queries fetch F× fewer rows than per-field layouts (F = number of fields),
-  which is the dominant cost when reading hot terms.
+  The primary postings are stored at **document level**: one row per
+  `(term, post_id)`. Queries fetch F× fewer rows than per-field layouts
+  (F = number of fields), which is the dominant cost when reading hot terms;
+  the per-field table is only consulted for scoping and weighting.
 
   ## Usage
 
@@ -56,6 +60,31 @@ defmodule AshScylla.Search.Storage do
       post_id uuid,
       tf smallint,
       PRIMARY KEY ((term, shard), post_id)
+    )
+    """
+  end
+
+  @doc """
+  Returns the CQL statement to create the `search_post_field_terms` table.
+
+  Per-field inverted index: each row maps a `(field, term, shard)` partition to
+  a post_id with the term's frequency within that field. Feeds field-scoped
+  term/phrase fetches and field-weighted scoring.
+
+  Partition key: `(field, term, shard)`. Clustering key: `post_id`.
+  """
+  @spec create_post_field_terms_cql(String.t() | nil) :: String.t()
+  def create_post_field_terms_cql(keyspace) do
+    table = Identifier.quote_name("search_post_field_terms")
+
+    """
+    CREATE TABLE IF NOT EXISTS #{qualified(keyspace)}#{table} (
+      field text,
+      term text,
+      shard smallint,
+      post_id uuid,
+      tf smallint,
+      PRIMARY KEY ((field, term, shard), post_id)
     )
     """
   end
@@ -114,6 +143,7 @@ defmodule AshScylla.Search.Storage do
   def create_tables(repo, keyspace) do
     statements = [
       create_post_terms_cql(keyspace),
+      create_post_field_terms_cql(keyspace),
       create_post_fields_cql(keyspace),
       create_doc_stats_cql(keyspace)
     ]
@@ -137,6 +167,7 @@ defmodule AshScylla.Search.Storage do
 
     statements = [
       "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_post_terms")}",
+      "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_post_field_terms")}",
       "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_post_fields")}",
       "DROP TABLE IF EXISTS #{ks}.#{Identifier.quote_name("search_doc_stats")}"
     ]
@@ -216,6 +247,91 @@ defmodule AshScylla.Search.Storage do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # Synthetic phrase terms join two adjacent analyzed tokens with the unit
+  # separator (U+001F). The analyzer never produces that character, so bigram
+  # terms cannot collide with real vocabulary terms.
+  @bigram_byte 0x1F
+  @bigram_separator <<@bigram_byte>>
+
+  @doc """
+  Returns the separator used to join adjacent tokens into a phrase bigram.
+  """
+  @spec bigram_separator() :: <<_::8>>
+  def bigram_separator, do: @bigram_separator
+
+  @doc """
+  Joins two adjacent analyzed tokens into a synthetic phrase bigram term.
+  """
+  @spec bigram(String.t(), String.t()) :: String.t()
+  def bigram(left, right), do: left <> @bigram_separator <> right
+
+  @doc """
+  Builds the synthetic bigram terms for an ordered token sequence.
+
+  A sequence shorter than two tokens has no bigrams.
+
+  ## Examples
+
+      iex> Storage.bigrams(["phoenix", "web", "framework"])
+      ["phoenix\\x1Fweb", "web\\x1Fframework"]
+  """
+  @spec bigrams([String.t()]) :: [String.t()]
+  def bigrams(terms) do
+    terms
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.map(fn [left, right] -> bigram(left, right) end)
+  end
+
+  @doc """
+  Returns true when the term is a synthetic phrase bigram.
+  """
+  @spec bigram?(String.t()) :: boolean()
+  def bigram?(term) when is_binary(term), do: separator_position(term, 0) != nil
+
+  # Single-byte scan. The separator is one byte, and walking the binary
+  # directly is markedly faster than `:binary.match/2` with an uncompiled
+  # pattern (which recompiles the pattern on every call) — this runs once per
+  # indexed term and once per scored term.
+  defp separator_position(<<>>, _pos), do: nil
+  defp separator_position(<<@bigram_byte, _rest::binary>>, pos), do: pos
+  defp separator_position(<<_byte, rest::binary>>, pos), do: separator_position(rest, pos + 1)
+
+  @doc """
+  Splits a synthetic phrase bigram back into its two tokens.
+
+  Returns `nil` for ordinary terms.
+
+  ## Examples
+
+      iex> Storage.split_bigram(Storage.bigram("phoenix", "framework"))
+      {"phoenix", "framework"}
+
+      iex> Storage.split_bigram("phoenix")
+      nil
+  """
+  @spec split_bigram(String.t()) :: {String.t(), String.t()} | nil
+  def split_bigram(term) when is_binary(term) do
+    case separator_position(term, 0) do
+      nil ->
+        nil
+
+      pos ->
+        right_start = pos + 1
+        {binary_part(term, 0, pos), binary_part(term, right_start, byte_size(term) - right_start)}
+    end
+  end
+
+  @doc """
+  Keeps only real (unigram) terms, dropping synthetic phrase bigrams.
+
+  Used wherever statistics must count vocabulary terms only: bigrams have no
+  document frequency and must not inflate document lengths.
+  """
+  @spec unigrams(%{String.t() => pos_integer()}) :: %{String.t() => pos_integer()}
+  def unigrams(term_map) when is_map(term_map) do
+    Map.reject(term_map, fn {term, _tf} -> bigram?(term) end)
   end
 
   @doc """

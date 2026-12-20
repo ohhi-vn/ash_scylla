@@ -182,12 +182,13 @@ defmodule AshScylla.DataLayer.Resolution do
   """
   @spec repo_keyspace(module()) :: String.t() | nil
   def repo_keyspace(resource) do
-    case repo(resource) do
-      repo when is_atom(repo) ->
-        if function_exported?(repo, :keyspace, 0), do: repo.keyspace()
+    repo = repo(resource)
 
-      _ ->
-        nil
+    # `function_exported?/3` is false for a module that has not been loaded
+    # yet, so load the repo first — otherwise a configured keyspace is missed
+    # depending on whether anything happened to load the repo earlier.
+    if Code.ensure_loaded?(repo) and function_exported?(repo, :keyspace, 0) do
+      repo.keyspace()
     end
   rescue
     # No repo configured for this resource (e.g. non-AshScylla test doubles).
@@ -227,6 +228,7 @@ defmodule AshScylla.DataLayer.Resolution do
     end
   end
 
+  @spec raise_no_repo(module()) :: no_return()
   defp raise_no_repo(resource) do
     raise """
     No repo configured for #{inspect(resource)}.

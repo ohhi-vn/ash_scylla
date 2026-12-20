@@ -35,6 +35,8 @@ defmodule AshScylla.Error do
 
   alias AshScylla.Error.ScyllaError
 
+  @type t :: %__MODULE__{message: String.t() | nil, or_split: term()}
+
   @doc """
   Wraps a Xandra error into a structured AshScylla error.
   """

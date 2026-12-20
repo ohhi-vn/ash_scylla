@@ -61,6 +61,8 @@ defmodule AshScylla.Schema do
   structs into a flat list of CQL strings for execution.
   """
 
+  alias AshScylla.DataLayer.Resolution
+
   @type cql :: String.t()
 
   @type resource :: %__MODULE__.Resource{
@@ -153,7 +155,7 @@ defmodule AshScylla.Schema do
           fallback_keyspace
 
         resource ->
-          AshScylla.DataLayer.Resolution.keyspace(resource) || fallback_keyspace
+          Resolution.keyspace(resource) || fallback_keyspace
       end
 
     %{keyspace: keyspace, domain: domain, resource: resource}

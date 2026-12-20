@@ -3,9 +3,13 @@ defmodule AshScylla.Search.Indexer.Builder do
   Builds the inverted index for a document.
 
   Writes document-level postings — one row per `(term, post_id)` with the
-  term's total frequency across all fields — to `search_post_terms`, and each
-  field's term/frequency map to `search_post_fields` for later diff-based
-  updates.
+  term's total frequency across all fields — to `search_post_terms`, per-field
+  postings to `search_post_field_terms`, and each field's term/frequency map to
+  `search_post_fields` for later diff-based updates.
+
+  Field maps include synthetic phrase bigrams (adjacent analyzed token pairs
+  joined by the unit separator), so phrase adjacency is maintained through the
+  same write path as ordinary terms.
 
   A document is written in a single `UNLOGGED BATCH`.
   """
@@ -43,8 +47,8 @@ defmodule AshScylla.Search.Indexer.Builder do
   end
 
   @doc """
-  Builds the UNLOGGED BATCH statement that inserts document-level postings
-  plus one `search_post_fields` row per non-empty field.
+  Builds the UNLOGGED BATCH statement that inserts document-level postings,
+  per-field postings, and one `search_post_fields` row per non-empty field.
 
   Values are interpolated only after validation/escaping: `post_id` must be a
   UUID, and terms/field names become escaped CQL string literals.
@@ -58,49 +62,72 @@ defmodule AshScylla.Search.Indexer.Builder do
     posting_inserts =
       fields_terms
       |> Storage.sum_field_maps()
-      |> Enum.map_join(";", &posting_insert(keyspace, post_id, &1))
+      |> Enum.map(&posting_insert(keyspace, post_id, &1))
+
+    field_posting_inserts =
+      Enum.flat_map(fields_terms, fn {field, terms} ->
+        Enum.map(terms, fn {term, tf} ->
+          field_posting_insert(keyspace, post_id, field, term, tf)
+        end)
+      end)
 
     field_inserts =
       fields_terms
       |> Enum.reject(fn {_field, terms} -> terms == [] end)
-      |> Enum.map_join(";", fn {field, terms} ->
+      |> Enum.map(fn {field, terms} ->
         map_literal = terms_map_literal(terms)
 
         "INSERT INTO #{ks}.#{table_fields} (post_id, field, terms) " <>
           "VALUES (#{post_id}, #{cql_string(field)}, {#{map_literal}})"
       end)
 
-    full = posting_inserts <> ";" <> field_inserts
-
-    case validate_cql_length(full) do
-      :ok ->
-        {:ok, "BEGIN UNLOGGED BATCH\n#{posting_inserts};\n#{field_inserts};\nAPPLY BATCH;"}
-
-      {:error, _} = error ->
-        error
-    end
+    batch(posting_inserts ++ field_posting_inserts ++ field_inserts)
   end
 
   @doc """
   Builds an UNLOGGED BATCH that upserts document-level posting rows only
-  (no `search_post_fields` writes). Used by the updater.
+  (no per-field or `search_post_fields` writes). Used by the updater.
   """
   @spec build_postings_batch_cql(String.t(), String.t(), [{String.t(), pos_integer()}]) ::
           {:ok, String.t()} | {:error, :batch_too_large}
   def build_postings_batch_cql(keyspace, post_id, terms) when is_list(terms) do
-    inserts = posting_inserts(keyspace, post_id, terms)
+    terms
+    |> Enum.map(&posting_insert(keyspace, post_id, &1))
+    |> batch()
+  end
 
-    case validate_cql_length(inserts) do
-      :ok ->
-        {:ok, "BEGIN UNLOGGED BATCH\n#{inserts};\nAPPLY BATCH;"}
+  @doc """
+  Builds an UNLOGGED BATCH that upserts per-field posting rows.
 
-      {:error, _} = error ->
-        error
+  Takes `%{"field" => [{term, tf}]}` for the fields whose postings changed.
+  Returns `{:ok, nil}` when there is nothing to write.
+  """
+  @spec build_field_postings_batch_cql(String.t(), String.t(), %{
+          String.t() => [{String.t(), pos_integer()}]
+        }) :: {:ok, String.t() | nil} | {:error, :batch_too_large}
+  def build_field_postings_batch_cql(keyspace, post_id, field_terms) when is_map(field_terms) do
+    inserts =
+      Enum.flat_map(field_terms, fn {field, terms} ->
+        Enum.map(terms, fn {term, tf} ->
+          field_posting_insert(keyspace, post_id, field, term, tf)
+        end)
+      end)
+
+    case inserts do
+      [] -> {:ok, nil}
+      _ -> batch(inserts)
     end
   end
 
-  defp posting_inserts(keyspace, post_id, terms) do
-    Enum.map_join(terms, ";", &posting_insert(keyspace, post_id, &1))
+  defp batch([]), do: {:ok, ""}
+
+  defp batch(statements) do
+    joined = Enum.join(statements, ";\n")
+
+    case validate_cql_length(joined) do
+      :ok -> {:ok, "BEGIN UNLOGGED BATCH\n#{joined};\nAPPLY BATCH;"}
+      {:error, _} = error -> error
+    end
   end
 
   defp posting_insert(keyspace, post_id, {term, tf}) do
@@ -112,8 +139,17 @@ defmodule AshScylla.Search.Indexer.Builder do
       "VALUES (#{cql_string(term)}, #{shard}, #{post_id}, #{tf})"
   end
 
+  defp field_posting_insert(keyspace, post_id, field, term, tf) do
+    ks = Identifier.quote_name(keyspace)
+    table = Identifier.quote_name("search_post_field_terms")
+    shard = Storage.shard_for(term)
+
+    "INSERT INTO #{ks}.#{table} (field, term, shard, post_id, tf) " <>
+      "VALUES (#{cql_string(field)}, #{cql_string(term)}, #{shard}, #{post_id}, #{tf})"
+  end
+
   @doc false
-  @spec cql_string(term()) :: String.t()
+  @spec cql_string(binary()) :: String.t()
   def cql_string(value) when is_binary(value) do
     escaped = String.replace(value, "'", "''")
     "'#{escaped}'"

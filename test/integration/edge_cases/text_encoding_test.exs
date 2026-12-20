@@ -45,10 +45,10 @@ defmodule AshScylla.EdgeCases.TextEncodingTest do
       if is_pid(conn) and Process.alive?(conn) do
         try do
           Xandra.stop(conn)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
 
@@ -56,10 +56,10 @@ defmodule AshScylla.EdgeCases.TextEncodingTest do
         # The connection may already be gone — stopping it is best effort.
         try do
           AshScylla.Connection.stop(AshScylla.TestRepo)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
     end)

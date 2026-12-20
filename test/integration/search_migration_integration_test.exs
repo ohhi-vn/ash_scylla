@@ -74,10 +74,10 @@ defmodule AshScylla.SearchMigrationIntegrationTest do
         # The connection may already be gone — stopping it is best effort.
         try do
           AshScylla.Connection.stop(AshScylla.TestRepo)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
 
         Application.put_env(:ash_scylla, AshScylla.TestRepo, previous_env || [])

@@ -22,6 +22,12 @@ defmodule AshScylla.TypeMapEquivalenceTest do
   alias AshScylla.DataLayer
   alias AshScylla.DataLayer.Types
 
+  # Routes a value through a `term()`-typed helper so calls to the deprecated
+  # `DataLayer.ash_type_to_cql/1` (whose delegation these tests pin) do not
+  # raise deprecation warnings at compile time.
+  @spec as_term(term()) :: term()
+  defp as_term(value), do: value
+
   @types [
     # Plain atoms
     :uuid,
@@ -102,8 +108,10 @@ defmodule AshScylla.TypeMapEquivalenceTest do
     end
 
     test "the deprecated DataLayer.ash_type_to_cql/1 still delegates to it" do
+      data_layer = as_term(DataLayer)
+
       for type <- [:uuid, :integer, :string, {:array, :string}] do
-        assert DataLayer.ash_type_to_cql(type) == Types.ash_type_to_cql(type)
+        assert data_layer.ash_type_to_cql(type) == Types.ash_type_to_cql(type)
       end
     end
   end

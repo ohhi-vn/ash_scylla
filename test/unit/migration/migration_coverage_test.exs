@@ -27,6 +27,10 @@ defmodule AshScylla.MigrationCoverageTest do
     actions do
       defaults([:read])
     end
+
+    resource do
+      require_primary_key?(false)
+    end
   end
 
   defmodule QbmNoPkNoId do
@@ -45,6 +49,10 @@ defmodule AshScylla.MigrationCoverageTest do
 
     actions do
       defaults([:read])
+    end
+
+    resource do
+      require_primary_key?(false)
     end
   end
 

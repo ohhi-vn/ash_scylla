@@ -68,6 +68,38 @@ defmodule AshScylla.SearchTest do
 
       assert Enum.all?(page.entries, fn {_id, score} -> score > 0.0 end)
     end
+
+    test "field weights change the ordering between title and body matches" do
+      defmodule FieldRankRepo do
+        @doc_postings %{"elixir" => [["p_title", 1], ["p_body", 2]]}
+
+        @field_postings %{
+          "title" => %{"elixir" => [["p_title", 1]]},
+          "body" => %{"elixir" => [["p_body", 2]]}
+        }
+
+        def query(_cql, [term]), do: {:ok, %{rows: Map.get(@doc_postings, term, [])}}
+
+        def query(_cql, [field, term]),
+          do: {:ok, %{rows: get_in(@field_postings, [field, term]) || []}}
+      end
+
+      # Without weights the body match has a higher total tf.
+      assert {:ok, page} = Search.search(FieldRankRepo, "ks", "elixir")
+      assert page.entries == [{"p_body", 2.0}, {"p_title", 1.0}]
+
+      # Weighting the title ×3 makes the title match outrank the body-only one.
+      assert {:ok, page} =
+               Search.search(FieldRankRepo, "ks", "elixir", field_weights: %{title: 3})
+
+      assert page.entries == [{"p_title", 3.0}, {"p_body", 2.0}]
+
+      # A zero weight drops the field's contribution entirely.
+      assert {:ok, page} =
+               Search.search(FieldRankRepo, "ks", "elixir", field_weights: %{title: 0})
+
+      assert page.entries == [{"p_body", 2.0}, {"p_title", 0.0}]
+    end
   end
 
   @post_id "550e8400-e29b-41d4-a716-446655440000"

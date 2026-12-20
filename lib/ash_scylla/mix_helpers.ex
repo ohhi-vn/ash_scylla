@@ -74,7 +74,7 @@ defmodule AshScylla.MixHelpers do
     domains
     |> Enum.filter(fn domain ->
       try do
-        Code.ensure_compiled(domain)
+        _ = Code.ensure_compiled(domain)
 
         if ash_domain?(domain) do
           true
@@ -98,7 +98,7 @@ defmodule AshScylla.MixHelpers do
   """
   @spec ash_domain?(module()) :: boolean()
   def ash_domain?(module) do
-    Code.ensure_compiled(module)
+    _ = Code.ensure_compiled(module)
     function_exported?(module, :domain?, 0)
   rescue
     _ -> false
@@ -109,7 +109,7 @@ defmodule AshScylla.MixHelpers do
   """
   @spec ash_scylla_resource?(module()) :: boolean()
   def ash_scylla_resource?(resource) do
-    Code.ensure_compiled(resource)
+    _ = Code.ensure_compiled(resource)
 
     case Ash.Resource.Info.data_layer(resource) do
       AshScylla.DataLayer -> true
@@ -175,6 +175,7 @@ defmodule AshScylla.MixHelpers do
     end
   end
 
+  @spec raise_no_repo_found() :: no_return()
   defp raise_no_repo_found do
     Mix.raise("""
     No repo found.
@@ -274,7 +275,7 @@ defmodule AshScylla.MixHelpers do
     |> Enum.map(&file_to_module/1)
     |> Enum.reject(&is_nil/1)
     |> Enum.filter(fn module ->
-      Code.ensure_compiled(module)
+      _ = Code.ensure_compiled(module)
       function_exported?(module, :__info__, 1) and ash_scylla_resource?(module)
     end)
     |> Enum.uniq()

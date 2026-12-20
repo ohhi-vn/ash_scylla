@@ -49,6 +49,83 @@ defmodule AshScylla.Search.AnalyzerTest do
     end
   end
 
+  describe "diacritic folding" do
+    test "accented and unaccented document text analyze identically" do
+      assert Analyzer.analyze("café") == Analyzer.analyze("cafe")
+      assert Analyzer.analyze("naïve résumé") == Analyzer.analyze("naive resume")
+    end
+
+    test "accented and unaccented queries analyze identically" do
+      assert Analyzer.analyze_query("café") == Analyzer.analyze_query("cafe")
+    end
+
+    test "composed and decomposed spellings analyze identically at index and query time" do
+      composed = "café"
+      decomposed = "cafe\u0301"
+
+      assert Analyzer.analyze(composed) == Analyzer.analyze(decomposed)
+      assert Analyzer.analyze_query(composed) == Analyzer.analyze_query(decomposed)
+    end
+  end
+
+  describe "token boundaries" do
+    test "contraction matches its apostrophe-free query form" do
+      assert Analyzer.analyze_query("don't") == Analyzer.analyze_query("dont")
+      assert Analyzer.analyze_query("don't") == ["dont"]
+      assert Analyzer.analyze("don't") == Analyzer.analyze("dont")
+    end
+
+    test "hyphenated compound is searchable by its parts" do
+      document = Analyzer.analyze("state-of-the-art") |> Enum.map(&elem(&1, 0))
+
+      for part <- ["state", "art"] do
+        assert part in document
+        assert Analyzer.analyze_query(part) == [part]
+      end
+    end
+
+    test "numbers remain searchable" do
+      assert Analyzer.analyze_query("2026") == ["2026"]
+      assert {"2026", 1} in Analyzer.analyze("released 2026")
+    end
+
+    test "CJK substring query matches parts of a longer run" do
+      document = Analyzer.analyze("中国人") |> Enum.map(&elem(&1, 0))
+
+      for substring <- ["中国", "国人"] do
+        assert Enum.all?(Analyzer.analyze_query(substring), &(&1 in document))
+      end
+    end
+
+    test "single CJK character query matches" do
+      document = Analyzer.analyze("中国人") |> Enum.map(&elem(&1, 0))
+
+      assert Analyzer.analyze_query("国") == ["国"]
+      assert "国" in document
+    end
+  end
+
+  describe "analyze_with_positions/2" do
+    test "returns analyzed tokens in document order, keeping duplicates" do
+      assert Analyzer.analyze_with_positions("Framework phoenix framework") ==
+               ["framework", "phoenix", "framework"]
+    end
+
+    test "applies the same pipeline as analyze/2" do
+      text = "The Running Cats are Learning Elixir"
+
+      assert Analyzer.analyze_with_positions(text) |> Enum.frequencies() |> Enum.sort() ==
+               Analyzer.analyze(text) |> Enum.sort()
+    end
+
+    test "respects pipeline options" do
+      assert Analyzer.analyze_with_positions("Running", stem: false) == ["running"]
+
+      assert Analyzer.analyze_with_positions("The running", remove_stop_words: false) ==
+               ["the", "run"]
+    end
+  end
+
   describe "analyze_query/1" do
     test "analyzes query terms for searching" do
       result = Analyzer.analyze_query("learning phoenix framework")

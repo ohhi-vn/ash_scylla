@@ -22,8 +22,8 @@ defmodule AshScylla.Test.ContainerEngine do
   def reachable? do
     case engine_type() do
       :none -> false
-      :podman -> System.cmd("podman", ["version"], stderr_to_stdout: true) |> elem(0) == 0
-      :docker -> System.cmd("docker", ["version"], stderr_to_stdout: true) |> elem(0) == 0
+      :podman -> System.cmd("podman", ["version"], stderr_to_stdout: true) |> elem(1) == 0
+      :docker -> System.cmd("docker", ["version"], stderr_to_stdout: true) |> elem(1) == 0
     end
   end
 

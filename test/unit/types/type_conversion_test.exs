@@ -138,13 +138,7 @@ defmodule AshScylla.TypeConversionTest do
 
         send(self(), {:type_query, query, raw_params, opts})
 
-        case roundtrip_result(query, raw_params) do
-          nil ->
-            {:error, %Xandra.Error{reason: :overloaded, message: nil, warnings: []}}
-
-          result ->
-            result
-        end
+        roundtrip_result(query, raw_params)
       end
 
       defp roundtrip_result(query, raw_params) do

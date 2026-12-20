@@ -159,8 +159,7 @@ defmodule AshScylla.MigrationGenerator do
   Useful for initial setup.
   """
   def take_snapshots(opts \\ []) do
-    opts = %{struct(__MODULE__, opts) | snapshots_only: true}
-    generate(opts)
+    generate(Keyword.put(opts, :snapshots_only, true))
   end
 
   # ── Resource Discovery ───────────────────────────────────────────────────
@@ -281,7 +280,12 @@ defmodule AshScylla.MigrationGenerator do
 
   @search_snapshot_key "search"
 
-  @search_tables ["search_post_terms", "search_post_fields", "search_doc_stats"]
+  @search_tables [
+    "search_post_terms",
+    "search_post_field_terms",
+    "search_post_fields",
+    "search_doc_stats"
+  ]
 
   # Emits a dedicated search-tables migration (plus its snapshot marker) when
   # the repo enables search and the marker does not exist. Returns
@@ -332,6 +336,7 @@ defmodule AshScylla.MigrationGenerator do
     statements =
       [
         Storage.create_post_terms_cql(nil),
+        Storage.create_post_field_terms_cql(nil),
         Storage.create_post_fields_cql(nil),
         Storage.create_doc_stats_cql(nil)
       ]
@@ -595,8 +600,8 @@ defmodule AshScylla.MigrationGenerator do
                %{
                  attributes:
                    existing_attrs
-                   |> Enum.filter(&(&1["name"] in attrs_to_remove))
-                   |> Enum.map(&String.to_atom(&1["name"]))
+                   |> Enum.filter(&(String.to_atom(&1["name"]) in attrs_to_remove))
+                   |> Enum.map(&%{name: String.to_atom(&1["name"])})
                }}
             ]
           else

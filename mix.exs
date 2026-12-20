@@ -4,7 +4,7 @@ defmodule AshScylla.MixProject do
   def project do
     [
       app: :ash_scylla,
-      version: "1.12.0",
+      version: "2.0.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -25,14 +25,25 @@ defmodule AshScylla.MixProject do
       test_coverage: [
         tool: Mix.Tasks.Test.Coverage,
         output: "cover",
-        summary: [threshold: 85],
+        # The default gate is the unit gate: what the suite reaches without a
+        # database. The combined unit+integration run is gated at 95% in CI,
+        # where ScyllaDB is provisioned, by setting
+        # ASH_SCYLLA_COVERAGE_THRESHOLD=95 for that run.
+        summary: [threshold: coverage_threshold()],
         ignore_modules: [
-          AshScylla.MixHelpers,
-          ~r"^AshScylla\.Mix\.Tasks\.",
-          AshScylla.NewTemplate,
-          AshScylla.ResourceGenerator,
-          AshScylla.MigrationGenerator,
-          AshScylla.MigrationGenerator.Operation
+          # Test fixtures only: modules compiled from `test/support` (plus
+          # the `Inspect` implementations generated for fixture resources).
+          # Production modules are never excluded here, so the coverage
+          # number reflects production code.
+          ~r"^Inspect\.",
+          ~r"^MyApp\.",
+          ~r"^AshScylla\.Test",
+          ~r"^AshScylla\.SecondTest",
+          ~r"^AshScylla\.ThirdTest",
+          ~r"^AshScylla\.(Aggregate|Collection|Lock|Paged|PagedRead|Tenant|Text|Timeout|Ttl|Write|KeyspaceTenant)(Domain|Resource|Repo)?(\.|$)",
+          ~r"^AshScylla\.DataLayer\.MultiDomainTest\.",
+          ~r"^AshScylla\.SchemaFixtures(\.|$)",
+          AshScylla.ScyllaContainer
         ]
       ],
       consolidate_protocols: Mix.env() != :test,
@@ -43,6 +54,16 @@ defmodule AshScylla.MixProject do
   # Specifies which paths to compile per environment.
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
+
+  # The coverage gate. The unit run is gated at the level it reaches without a
+  # database; the combined unit+integration run is gated at 95% by CI setting
+  # ASH_SCYLLA_COVERAGE_THRESHOLD.
+  defp coverage_threshold do
+    case System.get_env("ASH_SCYLLA_COVERAGE_THRESHOLD") do
+      nil -> 93
+      value -> String.to_integer(value)
+    end
+  end
 
   # Run "mix help compile.app" to learn about applications.
   def application do
@@ -150,6 +171,7 @@ defmodule AshScylla.MixProject do
       # for credo/dialyzer tooling without affecting the published package.
       {:hackney, "~> 4.3", override: true, only: [:dev, :test]},
       {:testcontainer_ex, "~> 0.9", only: [:test], runtime: false},
+      {:stream_data, "~> 1.0"},
       {:benchee, "~> 1.5", only: [:dev, :test]},
       {:benchee_html, "~> 1.0", only: [:dev, :test]},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
@@ -163,7 +185,13 @@ defmodule AshScylla.MixProject do
 
   defp aliases do
     [
-      "test.ci": ["credo --strict", "test --exclude integration"],
+      "test.ci": [
+        "credo --strict",
+        # Mix tasks run once per invocation, so re-enable Credo for the
+        # second (tests) config run.
+        "run --eval \"Mix.Task.reenable(\\\"credo\\\"); Mix.Tasks.Credo.run([\\\"--strict\\\", \\\"-C\\\", \\\"tests\\\"])\"",
+        "test --exclude integration"
+      ],
 
       # The default `mix test` runs the tests that do not need a database.
       test: ["test --exclude integration"],
@@ -198,7 +226,14 @@ defmodule AshScylla.MixProject do
       # Testing & Coverage
       coveralls: ["test --cover", "coveralls.html"],
       # Code Quality
-      quality: ["format --check-formatted", "credo --strict", "dialyzer"]
+      quality: [
+        "format --check-formatted",
+        "credo --strict",
+        # Mix tasks run once per invocation, so re-enable Credo for the
+        # second (tests) config run.
+        "run --eval \"Mix.Task.reenable(\\\"credo\\\"); Mix.Tasks.Credo.run([\\\"--strict\\\", \\\"-C\\\", \\\"tests\\\"])\"",
+        "dialyzer"
+      ]
     ]
   end
 

@@ -102,6 +102,7 @@ defmodule AshScylla.SearchMigrationGeneratorTest do
 
       assert contents =~ "AshScylla.Migrations.CreateSearchTables"
       assert contents =~ ~r/CREATE TABLE IF NOT EXISTS .*search_post_terms/
+      assert contents =~ ~r/CREATE TABLE IF NOT EXISTS .*search_post_field_terms/
       assert contents =~ ~r/CREATE TABLE IF NOT EXISTS .*search_post_fields/
       assert contents =~ ~r/CREATE TABLE IF NOT EXISTS .*search_doc_stats/
 
@@ -110,6 +111,47 @@ defmodule AshScylla.SearchMigrationGeneratorTest do
       refute contents =~ "search_migration_test_ks"
 
       assert snapshot_files(tmp) == ["search_dev.json"]
+    end
+
+    test "generated DDL matches the runtime DDL" do
+      tmp = tmp_dir("search_mig_parity")
+      override_domains!([AshScylla.SearchMigrationGeneratorTest.SearchDomain])
+
+      MigrationGenerator.generate(
+        domains: [SearchDomain],
+        migration_path: tmp,
+        snapshot_path: tmp,
+        dev: true
+      )
+
+      search_file =
+        tmp
+        |> migration_files()
+        |> Enum.find(&String.contains?(&1, "create_search_tables"))
+
+      contents = File.read!(Path.join(tmp, search_file))
+
+      runtime_statements = [
+        AshScylla.Search.Storage.create_post_terms_cql(nil),
+        AshScylla.Search.Storage.create_post_field_terms_cql(nil),
+        AshScylla.Search.Storage.create_post_fields_cql(nil),
+        AshScylla.Search.Storage.create_doc_stats_cql(nil)
+      ]
+
+      # The migration embeds each runtime statement as an escaped Elixir
+      # string literal, so exact parity is a substring check per statement.
+      for cql <- runtime_statements do
+        escaped =
+          cql
+          |> String.replace("\\", "\\\\")
+          |> String.replace("\"", "\\\"")
+          |> String.replace("\n", "\\n")
+
+        assert contents =~ escaped
+      end
+
+      assert length(Regex.scan(~r/CREATE TABLE IF NOT EXISTS/, contents)) ==
+               length(runtime_statements)
     end
 
     test "repeat codegen does not duplicate the search migration" do
@@ -167,6 +209,7 @@ defmodule AshScylla.SearchMigrationGeneratorTest do
         end)
 
       assert output =~ "search_doc_stats"
+      assert output =~ "search_post_field_terms"
       assert migration_files(tmp) == []
       refute File.exists?(Path.join([tmp, "search_repo", "search.json"]))
     end

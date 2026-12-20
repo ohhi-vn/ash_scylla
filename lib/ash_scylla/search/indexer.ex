@@ -10,6 +10,11 @@ defmodule AshScylla.Search.Indexer do
   a term shared across fields is stored once with its summed frequency, and
   updates recompute those totals from the per-field maps.
 
+  Each field's analyzed token sequence also yields synthetic phrase bigrams
+  (adjacent token pairs), indexed alongside the real terms so phrase queries
+  can require adjacency. Bigrams never enter `search_doc_stats`: they are not
+  vocabulary terms and must not affect document frequency or length.
+
   ## Usage
 
       # Index a new document
@@ -44,7 +49,7 @@ defmodule AshScylla.Search.Indexer do
     with {:ok, uuid} <- Identifier.validate_uuid(post_id),
          analyzed = analyze_fields(fields, opts),
          :ok <- Builder.index(repo, keyspace, uuid, analyzed) do
-      term_freqs = Storage.sum_field_maps(analyzed) |> Map.to_list()
+      term_freqs = analyzed |> Storage.sum_field_maps() |> Storage.unigrams() |> Map.to_list()
 
       # An empty document writes nothing; statistics must not count it.
       if term_freqs == [] do
@@ -92,9 +97,17 @@ defmodule AshScylla.Search.Indexer do
       if nothing_changed? do
         :ok
       else
-        with :ok <- Updater.apply_diff(repo, keyspace, uuid, upserts, deletes, provided) do
-          df_deltas = df_deltas(merged_old, merged_new)
-          length_delta = sum_tfs(Map.to_list(merged_new)) - sum_tfs(Map.to_list(merged_old))
+        with :ok <-
+               Updater.apply_diff(repo, keyspace, uuid, upserts, deletes, provided, stored_maps) do
+          # Statistics track vocabulary (unigram) terms only: phrase bigrams
+          # are synthetic and have no document frequency or length.
+          old_unigrams = Storage.unigrams(merged_old)
+          new_unigrams = Storage.unigrams(merged_new)
+
+          df_deltas = df_deltas(old_unigrams, new_unigrams)
+
+          length_delta =
+            sum_tfs(Map.to_list(new_unigrams)) - sum_tfs(Map.to_list(old_unigrams))
 
           DocStats.apply_update(repo, keyspace, uuid, df_deltas, length_delta)
         end
@@ -159,7 +172,18 @@ defmodule AshScylla.Search.Indexer do
 
   defp analyze_fields(fields, opts) do
     Map.new(fields, fn {field_name, text} ->
-      {to_string(field_name), Analyzer.analyze(text, opts)}
+      {to_string(field_name), analyze_field(text, opts)}
     end)
+  end
+
+  # A field's indexed terms: unigram frequencies plus the frequencies of the
+  # synthetic adjacent-pair bigrams, sorted for deterministic CQL output.
+  defp analyze_field(text, opts) do
+    tokens = Analyzer.analyze_with_positions(text, opts)
+
+    tokens
+    |> Enum.frequencies()
+    |> Map.merge(tokens |> Storage.bigrams() |> Enum.frequencies())
+    |> Enum.sort_by(&elem(&1, 0))
   end
 end

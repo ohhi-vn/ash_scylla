@@ -23,14 +23,19 @@ defmodule AshScylla.Search.Analyzer do
   alias AshScylla.Search.Analyzer.{Normalizer, Stemmer, StopWords, Tokenizer}
 
   @doc """
-  Analyzes text and returns a list of `{term, term_frequency}` tuples.
+  Analyzes text and returns the analyzed token sequence in document order.
 
-  The terms are:
+  This is the core pipeline; `analyze/2` and `analyze_query/2` are built on
+  top of it. The terms are:
+
     1. Tokenized from the input text
-    2. Normalized (lowercase, punctuation removal, NFC)
+    2. Normalized (lowercase, diacritic folding, punctuation removal)
     3. Filtered to remove stop words
     4. Stemmed to their root form
-    5. Deduplicated with frequency counts
+
+  Order is preserved (duplicates included), so callers that need adjacency
+  information (phrase indexing and matching) can reconstruct positions from
+  the sequence.
 
   ## Options
     * `:stem` — whether to apply stemming (default: `true`)
@@ -39,11 +44,11 @@ defmodule AshScylla.Search.Analyzer do
 
   ## Examples
 
-      iex> Analyzer.analyze("The Phoenix Framework is running fast")
-      [{"phoenix", 1}, {"framework", 1}, {"run", 1}, {"fast", 1}]
+      iex> Analyzer.analyze_with_positions("The Phoenix Framework is running fast")
+      ["phoenix", "framework", "run", "fast"]
   """
-  @spec analyze(String.t(), keyword()) :: [{String.t(), pos_integer()}]
-  def analyze(text, opts \\ []) when is_binary(text) do
+  @spec analyze_with_positions(String.t(), keyword()) :: [String.t()]
+  def analyze_with_positions(text, opts \\ []) when is_binary(text) do
     stem? = Keyword.get(opts, :stem, true)
     remove_stop? = Keyword.get(opts, :remove_stop_words, true)
     min_length = Keyword.get(opts, :min_length, 1)
@@ -60,14 +65,34 @@ defmodule AshScylla.Search.Analyzer do
         terms
       end
 
-    terms =
-      if stem? do
-        Enum.map(terms, &Stemmer.stem/1)
-      else
-        terms
-      end
+    if stem? do
+      Enum.map(terms, &Stemmer.stem/1)
+    else
+      terms
+    end
+  end
 
-    count_terms(terms)
+  @doc """
+  Analyzes text and returns a list of `{term, term_frequency}` tuples.
+
+  Builds on `analyze_with_positions/2` and collapses the ordered token
+  sequence into frequencies, sorted by term.
+
+  ## Options
+    * `:stem` — whether to apply stemming (default: `true`)
+    * `:remove_stop_words` — whether to remove stop words (default: `true`)
+    * `:min_length` — minimum token length (default: `1`)
+
+  ## Examples
+
+      iex> Analyzer.analyze("The Phoenix Framework is running fast")
+      [{"fast", 1}, {"framework", 1}, {"phoenix", 1}, {"run", 1}]
+  """
+  @spec analyze(String.t(), keyword()) :: [{String.t(), pos_integer()}]
+  def analyze(text, opts \\ []) when is_binary(text) do
+    text
+    |> analyze_with_positions(opts)
+    |> count_terms()
   end
 
   @doc """

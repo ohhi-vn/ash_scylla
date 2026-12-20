@@ -36,6 +36,28 @@ defmodule AshScylla.Benchmarks.Search do
 
       MIX_ENV=dev mix run benchmarks/search_bench.exs
       SEARCH_BENCH_DOCS=100000 MIX_ENV=dev mix run benchmarks/search_bench.exs
+
+  ## Baseline notes (phrase/prefix/field postings change)
+
+  Measured against the previous commit with an idle machine
+  (`SEARCH_BENCH_TIME=0.5 SEARCH_BENCH_DOCS=1000`). Existing scenarios that
+  moved beyond noise, and why:
+
+    * `builder/batch CQL *` ~2.0x — the same batch now also carries per-field
+      posting inserts (and field maps include phrase bigrams). This is the
+      write cost of field scoping/weighting; index throughput, not query
+      latency, pays it.
+    * `analyzer/*` ~1.2–1.3x — diacritic folding (NFKD strip/recompose, with an
+      ASCII fast path) and CJK-run expansion run on every token.
+    * `parser/*` ~1.2x — recursive-descent lexer; absolute cost stays under
+      1 μs per query.
+    * `ranking/tfidf`, `ranking/bm25` ~1.2x — phrase terms are separated from
+      ordinary terms before scoring.
+    * Planner and end-to-end scenarios stay within run-to-run noise (±10%).
+
+  New scenarios: `planner/prefix expansion`, `planner/field-scoped term`,
+  `planner/field-weighted AND 3 terms`, `search/end-to-end phrase, bm25`, and
+  `search/end-to-end field-weighted, tf`.
   """
 
   alias AshScylla.Search
@@ -50,14 +72,53 @@ defmodule AshScylla.Benchmarks.Search do
     @moduledoc false
     # Serves pre-built posting rows keyed by term. Row shape matches Xandra:
     # [post_id, tf]. Backed by :persistent_term so the lookup itself adds no
-    # measurable overhead.
-    def query(_cql, [term]) do
-      {:ok, %{rows: postings(term)}}
+    # measurable overhead. Per-field postings and the vocabulary read used by
+    # prefix expansion are served from the same index.
+    def query(cql, [term]) do
+      if String.contains?(cql, "search_doc_stats") do
+        {:ok, %{rows: []}}
+      else
+        {:ok, %{rows: postings(term)}}
+      end
     end
 
-    defp postings(term) do
-      :persistent_term.get({__MODULE__, :index}, %{}) |> Map.get(term, [])
+    def query(cql, [field, term]) do
+      if String.contains?(cql, "search_post_field_terms") do
+        {:ok, %{rows: field_postings(field, term)}}
+      else
+        {:ok, %{rows: []}}
+      end
     end
+
+    def query(_cql, _params), do: {:ok, %{rows: []}}
+
+    # Vocabulary range read for prefix expansion.
+    def query_all(cql, [scope, prefix | _], _opts) when scope == "term" do
+      if String.contains?(cql, "key >=") do
+        {:ok, %{rows: vocabulary(prefix) |> Enum.map(&[&1])}}
+      else
+        {:ok, %{rows: []}}
+      end
+    end
+
+    def query_all(cql, params, _opts), do: query(cql, params)
+
+    defp postings(term), do: index() |> Map.get(term, [])
+
+    defp field_postings(field, term) do
+      index()
+      |> Map.get({:field, field, term}, [])
+    end
+
+    defp vocabulary(prefix) do
+      index()
+      |> Map.keys()
+      |> Enum.filter(&is_binary/1)
+      |> Enum.reject(&String.contains?(&1, <<0x1F>>))
+      |> Enum.filter(&String.starts_with?(&1, prefix))
+    end
+
+    defp index, do: :persistent_term.get({__MODULE__, :index}, %{})
 
     def load(index) do
       :persistent_term.put({__MODULE__, :index}, index)
@@ -151,6 +212,22 @@ defmodule AshScylla.Benchmarks.Search do
         "planner/phrase (2 mid terms)" => fn ->
           Planner.plan(MemoryIndexRepo, "ks", phrase_ast, num_shards: @num_shards)
         end,
+        "planner/prefix expansion (dist*)" => fn ->
+          Planner.plan(MemoryIndexRepo, "ks", elem(Parser.parse("dist*"), 1),
+            num_shards: @num_shards
+          )
+        end,
+        "planner/field-scoped term" => fn ->
+          Planner.plan(MemoryIndexRepo, "ks", elem(Parser.parse("title:elixir"), 1),
+            num_shards: @num_shards
+          )
+        end,
+        "planner/field-weighted AND 3 terms" => fn ->
+          Planner.plan(MemoryIndexRepo, "ks", and3_ast,
+            num_shards: @num_shards,
+            field_weights: %{"title" => 3}
+          )
+        end,
 
         # ── Indexer.Builder (CQL construction) ──────────────────────────
         "builder/batch CQL 10 terms" => fn ->
@@ -215,6 +292,18 @@ defmodule AshScylla.Benchmarks.Search do
         "search/end-to-end AND + NOT, bm25" => fn ->
           {:ok, _page} =
             Search.search(MemoryIndexRepo, "ks", "web -distributed", strategy: :bm25)
+
+          :ok
+        end,
+        "search/end-to-end phrase, bm25" => fn ->
+          {:ok, _page} = Search.search(MemoryIndexRepo, "ks", ~s("web framework"), strategy: :bm25)
+          :ok
+        end,
+        "search/end-to-end field-weighted, tf" => fn ->
+          {:ok, _page} =
+            Search.search(MemoryIndexRepo, "ks", "elixir framework",
+              field_weights: %{"title" => 3}
+            )
 
           :ok
         end
@@ -296,7 +385,17 @@ defmodule AshScylla.Benchmarks.Search do
       "elixir" => rows(mid),
       "framework" => rows(mid),
       "distributed" => rows(rare),
-      "liveview" => rows(rare)
+      "liveview" => rows(rare),
+      # Phrase bigrams (adjacent pairs in the same field).
+      "web" <> <<0x1F>> <> "framework" => rows(mid),
+      "elixir" <> <<0x1F>> <> "framework" => rows(rare),
+      # Per-field postings for scoped and weighted scenarios.
+      {:field, "title", "elixir"} => rows(mid),
+      {:field, "body", "elixir"} => rows(frequent),
+      {:field, "title", "framework"} => rows(rare),
+      {:field, "body", "framework"} => rows(mid),
+      {:field, "title", "distributed"} => rows(rare),
+      {:field, "body", "distributed"} => rows(rare)
     }
   end
 

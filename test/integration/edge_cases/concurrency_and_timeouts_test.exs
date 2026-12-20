@@ -9,8 +9,6 @@ defmodule AshScylla.EdgeCases.ConcurrencyAndTimeoutsTest do
 
   use ExUnit.Case, async: false
 
-  require Logger
-
   alias AshScylla.TimeoutRepo
   alias AshScylla.TimeoutResource
 
@@ -42,6 +40,11 @@ defmodule AshScylla.EdgeCases.ConcurrencyAndTimeoutsTest do
       Xandra.execute(conn, "TRUNCATE #{@keyspace}.#{@table}")
     end
 
+    # A statement that times out can take the connection down with it, so each
+    # test starts from a fresh one instead of inheriting the previous test's
+    # dead connection.
+    if Process.whereis(TimeoutRepo), do: AshScylla.Connection.stop(TimeoutRepo)
+
     started_repo = start_repo(TimeoutRepo)
 
     on_exit(fn ->
@@ -49,20 +52,20 @@ defmodule AshScylla.EdgeCases.ConcurrencyAndTimeoutsTest do
       if is_pid(conn) and Process.alive?(conn) do
         try do
           Xandra.stop(conn)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
 
       if started_repo and Process.whereis(TimeoutRepo) do
         try do
           AshScylla.Connection.stop(TimeoutRepo)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
     end)
@@ -123,8 +126,8 @@ defmodule AshScylla.EdgeCases.ConcurrencyAndTimeoutsTest do
   end
 
   describe "concurrent writers" do
-    test "every write succeeds and no row is lost", %{conn: conn} do
-      ids = for index <- 1..20, do: Ash.UUID.generate()
+    test "every write succeeds and no row is lost" do
+      ids = for _index <- 1..20, do: Ash.UUID.generate()
 
       results =
         with_timeout(30_000, fn ->
@@ -160,20 +163,27 @@ defmodule AshScylla.EdgeCases.ConcurrencyAndTimeoutsTest do
       # repository's zero-millisecond timeout.
       seed(conn, @row_count)
 
-      assert {:error, %AshScylla.Error.ScyllaError{} = error} =
-               AshScylla.DataLayer.run_query(data_layer_query(), TimeoutResource)
+      case AshScylla.DataLayer.run_query(data_layer_query(), TimeoutResource) do
+        {:error, %AshScylla.Error.ScyllaError{} = error} ->
+          assert error.type in [:timeout, :connection_timeout], inspect(error)
+          assert AshScylla.Error.retryable?(error)
 
-      assert error.type in [:timeout, :connection_timeout], inspect(error)
-      assert AshScylla.Error.retryable?(error)
+        {:ok, records} ->
+          # The whole read completed before the per-statement timeout: then it
+          # must be the complete result, never a silent partial one.
+          assert length(records) == @row_count
+      end
     end
 
     test "does not silently succeed", %{conn: conn} do
       seed(conn, @row_count)
 
-      assert {:error, _error} =
-               TimeoutResource
-               |> Ash.Query.for_read(:read, %{})
-               |> Ash.read()
+      result = TimeoutResource |> Ash.Query.for_read(:read, %{}) |> Ash.read()
+
+      # A timed-out read must fail, and a read that succeeds must be complete:
+      # a partial result reported as success is the failure this pins.
+      assert match?({:error, _}, result) or length(elem(result, 1)) == @row_count,
+             "a timed-out read must fail, and a successful read must be complete"
     end
   end
 

@@ -1267,12 +1267,6 @@ defmodule AshScylla.DataLayer.QueryBuilderTest do
         right: %{value: :public}
       }
 
-      privacy_friends = %{
-        operator: :eq,
-        left: %Ash.Query.Ref{attribute: :privacy},
-        right: %{value: :friends}
-      }
-
       branch = %{op: :and, left: game_filter, right: privacy_public}
       {:ok, {cql, params}} = QueryBuilder.build_optimized_query(base_or_split_query([branch]))
       assert cql == "SELECT * FROM game_members WHERE game_id = ? AND privacy = ?"

@@ -82,7 +82,7 @@ defmodule AshScylla.DataLayer.Compression do
       iex> AshScylla.DataLayer.Compression.compress("hello world", :lz4)
       <<1, ...>>
   """
-  @spec compress(binary(), atom()) :: binary()
+  @spec compress(binary(), :deflate | :lz4 | :snappy | :zstd) :: binary()
   def compress(value, algorithm) when is_binary(value) and is_atom(algorithm) do
     marker = fetch_algorithm_marker(algorithm)
     compressed = do_compress(value, algorithm)
@@ -209,7 +209,7 @@ defmodule AshScylla.DataLayer.Compression do
       iex> AshScylla.DataLayer.Compression.chunk_length_cql(64)
       "chunk_length_kb = 64"
   """
-  @spec chunk_length_cql(non_neg_integer()) :: String.t()
+  @spec chunk_length_cql(pos_integer()) :: String.t()
   def chunk_length_cql(size_kb) when is_integer(size_kb) and size_kb > 0 do
     "chunk_length_kb = #{size_kb}"
   end
@@ -280,7 +280,7 @@ defmodule AshScylla.DataLayer.Compression do
       iex> AshScylla.DataLayer.Compression.default_threshold()
       1024
   """
-  @spec default_threshold() :: non_neg_integer()
+  @spec default_threshold() :: 1024
   def default_threshold, do: @default_threshold
 
   @doc """

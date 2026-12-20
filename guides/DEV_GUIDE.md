@@ -348,8 +348,11 @@ users = User |> Ash.read()
 # Fast, no database needed. Uses fake/mock repos.
 mix test --exclude integration
 
-# With coverage report → cover/index.html
-mix test --exclude integration --cover
+# Unit coverage report → cover/ (enforces the gate configured in mix.exs)
+mix test --cover
+
+# Combined unit + integration coverage → cover/ (needs a reachable ScyllaDB)
+mix test.all --cover
 
 # ── Integration tests ────────────────────────────────────────────────────────
 # Need a running ScyllaDB instance.
@@ -445,11 +448,26 @@ mix run benchmarks/run_benchmarks.exs
 
 ### Coverage Report
 
+There are two coverage gates, both configured through
+`mix.exs` (`test_coverage.summary.threshold`) and both excluding only
+test-fixture modules, so the reported number reflects production code:
+
+- **Unit gate: 93%** - what the suite reaches without a database.
+- **Combined gate: 95%** - the unit + integration run, enforced in CI where
+  ScyllaDB is provisioned. Some branches only execute against a real server,
+  so the combined run is the complete measurement.
+
 ```bash
-mix test --exclude integration --cover
+# Unit coverage (no database needed), gated at 93%
+mix test --cover
+
+# Combined unit + integration coverage, gated at 95%
+ASH_SCYLLA_COVERAGE_THRESHOLD=95 mix test.all --cover
 ```
 
-Generates `cover/index.html` — open it in a browser to see line-by-line coverage.
+Both commands exit non-zero when the total is below their gate and write
+`cover/` with one HTML file per module - open one in a browser to see
+line-by-line coverage.
 
 ### Running Tests in the Dev Container
 
@@ -791,7 +809,8 @@ To see the CQL that Ash generates, enable debug logging or use the
 
 ```bash
 mix format --check-formatted  # Formatting
-mix credo --strict            # Static analysis
+mix credo --strict            # Static analysis (lib/, default config)
+mix credo --strict -C tests   # Static analysis (test/, tests config)
 mix dialyzer                  # Type checking
 ```
 
@@ -812,10 +831,14 @@ mix format --check-formatted
 ### Static Analysis (Credo)
 
 ```bash
-# All checks with strict mode
+# All checks with strict mode (production code, default config)
 mix credo --strict
 
-# Categories
+# Test code (tests config: same checks, except the nested-module alias
+# suggestion, which is scoped away from tests)
+mix credo --strict -C tests
+
+# Categories (default config)
 mix credo --strict --only refactor    # Refactoring opportunities
 mix credo --strict --only warning     # Warnings
 mix credo --strict --only consistency # Consistency checks
@@ -849,6 +872,9 @@ mix quality
 
 Project uses `.credo.exs` with:
 - Strict mode enabled
+- Two configs: `default` for `lib/` and `tests` for `test/` (the
+  nested-module alias check is disabled for tests only; `mix test.ci` and
+  `mix quality` run both)
 - Max function complexity: 12 (cyclomatic)
 - Max nesting depth: 3
 - Custom checks for `length/1` vs empty list comparison
@@ -870,8 +896,11 @@ Common issues to fix:
 # Fast, no database needed. Uses fake/mock repos.
 mix test --exclude integration
 
-# With coverage report → cover/index.html
-mix test --exclude integration --cover
+# Unit coverage report → cover/ (enforces the gate configured in mix.exs)
+mix test --cover
+
+# Combined unit + integration coverage → cover/ (needs a reachable ScyllaDB)
+mix test.all --cover
 
 # ── Integration tests ────────────────────────────────────────────────────────
 # Need a running ScyllaDB instance.
@@ -972,11 +1001,26 @@ mix run benchmarks/run_benchmarks.exs
 
 ### Coverage Report
 
+There are two coverage gates, both configured through
+`mix.exs` (`test_coverage.summary.threshold`) and both excluding only
+test-fixture modules, so the reported number reflects production code:
+
+- **Unit gate: 93%** - what the suite reaches without a database.
+- **Combined gate: 95%** - the unit + integration run, enforced in CI where
+  ScyllaDB is provisioned. Some branches only execute against a real server,
+  so the combined run is the complete measurement.
+
 ```bash
-mix test --exclude integration --cover
+# Unit coverage (no database needed), gated at 93%
+mix test --cover
+
+# Combined unit + integration coverage, gated at 95%
+ASH_SCYLLA_COVERAGE_THRESHOLD=95 mix test.all --cover
 ```
 
-Generates `cover/index.html` — open it in a browser to see line-by-line coverage.
+Both commands exit non-zero when the total is below their gate and write
+`cover/` with one HTML file per module - open one in a browser to see
+line-by-line coverage.
 
 ### Running Tests in the Dev Container
 
@@ -1253,7 +1297,8 @@ mix run benchmarks/run_benchmarks.exs
 
 ```bash
 mix format --check-formatted  # Formatting
-mix credo --strict            # Static analysis
+mix credo --strict            # Static analysis (lib/, default config)
+mix credo --strict -C tests   # Static analysis (test/, tests config)
 mix dialyzer                  # Type checking
 ```
 
@@ -1274,10 +1319,14 @@ mix format --check-formatted
 ### Static Analysis (Credo)
 
 ```bash
-# All checks with strict mode
+# All checks with strict mode (production code, default config)
 mix credo --strict
 
-# Categories
+# Test code (tests config: same checks, except the nested-module alias
+# suggestion, which is scoped away from tests)
+mix credo --strict -C tests
+
+# Categories (default config)
 mix credo --strict --only refactor    # Refactoring opportunities
 mix credo --strict --only warning     # Warnings
 mix credo --strict --only consistency # Consistency checks
@@ -1311,6 +1360,9 @@ mix quality
 
 Project uses `.credo.exs` with:
 - Strict mode enabled
+- Two configs: `default` for `lib/` and `tests` for `test/` (the
+  nested-module alias check is disabled for tests only; `mix test.ci` and
+  `mix quality` run both)
 - Max function complexity: 12 (cyclomatic)
 - Max nesting depth: 3
 - Custom checks for `length/1` vs empty list comparison

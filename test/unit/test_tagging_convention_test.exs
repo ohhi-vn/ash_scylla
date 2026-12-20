@@ -45,6 +45,29 @@ defmodule AshScylla.TestTaggingConventionTest do
     end
   end
 
+  describe "skips" do
+    test "no test skips without a reason" do
+      offenders =
+        "test"
+        |> Path.join("**/*_test.exs")
+        |> Path.wildcard()
+        |> Enum.reject(&(&1 == @self))
+        |> Enum.filter(&skips_without_reason?/1)
+        |> Enum.map(&Path.relative_to_cwd/1)
+
+      assert offenders == [],
+             """
+             These files skip a test or module with no reason, so the report \
+             cannot say why it did not run.
+
+             Give each skip a non-empty reason (a string, or the dynamic \
+             database reason):
+
+             #{Enum.join(offenders, "\n")}
+             """
+    end
+  end
+
   describe "test/integration" do
     test "every file is tagged :integration" do
       offenders =
@@ -111,5 +134,12 @@ defmodule AshScylla.TestTaggingConventionTest do
     path
     |> File.read!()
     |> String.contains?("AshScylla.Test.Database.unavailable_reason()")
+  end
+
+  # A skip with no reason (`skip: true`) or an empty one (`skip: ""`).
+  defp skips_without_reason?(path) do
+    path
+    |> File.read!()
+    |> String.match?(~r/^\s*@(?:module)?tag\s+skip:\s*(?:true|"")\s*$/m)
   end
 end

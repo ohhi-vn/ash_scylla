@@ -9,6 +9,12 @@ defmodule AshScylla.EdgeCasesTest do
   alias AshScylla.DataLayer.{Batch, MaterializedView, Pagination, QueryBuilder}
   alias AshScylla.Migration
 
+  # Routes a deliberately mistyped value through a `term()`-typed helper so
+  # the compiler does not (correctly) reject the call site at compile time;
+  # the runtime error path is what these tests exercise.
+  @spec as_term(term()) :: term()
+  defp as_term(value), do: value
+
   describe "filter_to_cql/1 edge cases" do
     test "unknown map filter returns placeholder" do
       # Raw maps are now treated as parameter values
@@ -201,15 +207,13 @@ defmodule AshScylla.EdgeCasesTest do
 
     test "bang version raises on unknown" do
       assert_raise ArgumentError, fn ->
-        self()
-        |> then(&QueryBuilder.filter_to_cql!(&1, %MapSet{}, %{}))
+        QueryBuilder.filter_to_cql!(as_term(self()), %MapSet{}, %{})
       end
     end
 
     test "bang version raises on reference" do
       assert_raise ArgumentError, fn ->
-        make_ref()
-        |> then(&QueryBuilder.filter_to_cql!(&1, %MapSet{}, %{}))
+        QueryBuilder.filter_to_cql!(as_term(make_ref()), %MapSet{}, %{})
       end
     end
 

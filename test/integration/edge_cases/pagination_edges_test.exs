@@ -16,7 +16,6 @@ defmodule AshScylla.EdgeCases.PaginationEdgesTest do
   use ExUnit.Case, async: false
 
   require Ash.Query
-  require Logger
 
   alias AshScylla.PagedResource
 
@@ -57,10 +56,10 @@ defmodule AshScylla.EdgeCases.PaginationEdgesTest do
       if is_pid(conn) and Process.alive?(conn) do
         try do
           Xandra.stop(conn)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
 
@@ -68,10 +67,10 @@ defmodule AshScylla.EdgeCases.PaginationEdgesTest do
         # The connection may already be gone — stopping it is best effort.
         try do
           AshScylla.Connection.stop(AshScylla.TestRepo)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
     end)

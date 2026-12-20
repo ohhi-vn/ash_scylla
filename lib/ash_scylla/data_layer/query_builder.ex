@@ -599,7 +599,8 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   Returns `{:ok, indexed_columns}` if the filter can use indexes,
   or `{:error, reason}` if it cannot.
   """
-  @spec can_use_secondary_index?(term(), list()) :: {:ok, list()} | {:error, term()}
+  @spec can_use_secondary_index?(atom(), list()) ::
+          {:ok, [atom(), ...]} | {:error, :no_filters | {:missing_indexes, [any()]}}
   def can_use_secondary_index?(resource, filters) do
     indexed_columns =
       resource
@@ -719,6 +720,23 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     :overlaps => "?"
   }
 
+  # The single operator-to-CQL lookup shared by raw-value and expression
+  # translation. Falling back to `=` here would silently change the meaning
+  # of a filter, so an operator CQL cannot express is rejected instead.
+  defp operator_fragments!(op) do
+    case Map.fetch(@operator_mapping, op) do
+      {:ok, cql_op} ->
+        {cql_op, Map.get(@operator_values, op, "?")}
+
+      :error ->
+        raise AshScylla.Error,
+          message:
+            "The operator `#{inspect(op)}` cannot be expressed in CQL. " <>
+              "Supported operators are: " <>
+              "#{Enum.map_join(Map.keys(@operator_mapping), ", ", &inspect/1)}."
+    end
+  end
+
   # Helper to resolve operator CQL syntax for raw values (not %{value: ...} maps).
   # Uses multi-clause function to avoid LSP type-narrowing warnings.
   defp operator_cql(:is_nil, right, _params) when right in [true, false] do
@@ -747,23 +765,8 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   end
 
   defp operator_cql(op, _right, params) do
-    # Falling back to `=` here would silently change the meaning of the
-    # filter: an operator CQL cannot express would become an equality test
-    # and quietly return the wrong rows. The operator is rejected instead.
-    cql_op =
-      case Map.fetch(@operator_mapping, op) do
-        {:ok, cql_op} ->
-          cql_op
-
-        :error ->
-          raise AshScylla.Error,
-            message:
-              "The operator `#{inspect(op)}` cannot be expressed in CQL. " <>
-                "Supported operators are: " <>
-                "#{Enum.map_join(Map.keys(@operator_mapping), ", ", &inspect/1)}."
-      end
-
-    {cql_op, Map.get(@operator_values, op, "?"), params}
+    {cql_op, cql_val} = operator_fragments!(op)
+    {cql_op, cql_val, params}
   end
 
   @doc """
@@ -787,8 +790,16 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   """
   @spec filter_to_cql(term(), MapSet.t(), map()) ::
           {String.t(), list()} | {:error, {:unknown_filter, term()}}
+  # ── Shape normalization ───────────────────────────────────────────────────
+  # Supported Ash shapes are converted to the canonical operator/boolean maps
+  # handled below. Keeping normalization in these delegating clauses means the
+  # translation dispatch has one representation for each operator.
   def filter_to_cql(%Ash.Query.Operator.In{left: left, right: right}, uuid_fields, cql_types) do
     filter_to_cql(%{operator: :in, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(%Ash.Query.Operator.Has{left: left, right: right}, uuid_fields, cql_types) do
+    filter_to_cql(%{operator: :has, left: left, right: right}, uuid_fields, cql_types)
   end
 
   def filter_to_cql(
@@ -797,6 +808,55 @@ defmodule AshScylla.DataLayer.QueryBuilder do
         cql_types
       ) do
     filter_to_cql(%{operator: name, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(
+        %Ash.Query.BooleanExpression{op: :and, left: left, right: right},
+        uuid_fields,
+        cql_types
+      ) do
+    filter_to_cql(%{op: :and, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(
+        %Ash.Query.BooleanExpression{op: op, left: left, right: right},
+        uuid_fields,
+        cql_types
+      ) do
+    filter_to_cql(%{operator: op, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(
+        %{__function__?: true, name: name, arguments: [left, right]},
+        uuid_fields,
+        cql_types
+      )
+      when name in [:contains, :starts_with, :ends_with, :string_starts_with, :string_ends_with] do
+    filter_to_cql(
+      %{operator: canonical_string_operator(name), left: left, right: right},
+      uuid_fields,
+      cql_types
+    )
+  end
+
+  def filter_to_cql(%{name: name, args: [left, right]}, uuid_fields, cql_types)
+      when name in [:contains, :starts_with, :ends_with] do
+    filter_to_cql(%{operator: name, left: left, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(%{op: op, name: name, right: right}, uuid_fields, cql_types) do
+    filter_to_cql(%{operator: op, left: %{name: name}, right: right}, uuid_fields, cql_types)
+  end
+
+  def filter_to_cql(%{expression: expression}, uuid_fields, cql_types) do
+    expression
+    |> filter_to_cql(uuid_fields, cql_types)
+    |> maybe_iodata_to_binary()
+  end
+
+  def filter_to_cql(%{op: op, left: left, right: right}, uuid_fields, cql_types)
+      when op != :and do
+    filter_to_cql(%{operator: op, left: left, right: right}, uuid_fields, cql_types)
   end
 
   def filter_to_cql(%{__function__?: true, name: :fragment} = func, _uuid_fields, _cql_types) do
@@ -812,74 +872,6 @@ defmodule AshScylla.DataLayer.QueryBuilder do
       end)
 
     {IO.iodata_to_binary(cql_parts), params}
-  end
-
-  def filter_to_cql(
-        %{__function__?: true, name: :starts_with, arguments: [left, right]},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{operator: :starts_with, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(
-        %{__function__?: true, name: :ends_with, arguments: [left, right]},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{operator: :ends_with, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  # ── Function call: contains(column, value) → column LIKE %value% ───────
-  # Ash passes these as %Ash.Query.Function.Contains{__function__?: true, arguments: [...]}
-  def filter_to_cql(
-        %{__function__?: true, name: :contains, arguments: [left, right]},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{operator: :contains, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  # ── Plain map format: contains(column, value) (args key, legacy) ───────
-  def filter_to_cql(%{name: :contains, args: [left, right]}, uuid_fields, cql_types) do
-    filter_to_cql(%{operator: :contains, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(%{name: :starts_with, args: [left, right]}, uuid_fields, cql_types) do
-    filter_to_cql(%{operator: :starts_with, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(%{name: :ends_with, args: [left, right]}, uuid_fields, cql_types) do
-    filter_to_cql(%{operator: :ends_with, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  # The same three, in the shape Ash's function structs use.
-  def filter_to_cql(
-        %{__function__?: true, name: :contains, arguments: [left, right]},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{operator: :contains, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(
-        %{__function__?: true, name: :string_starts_with, arguments: [left, right]},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{operator: :starts_with, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(
-        %{__function__?: true, name: :string_ends_with, arguments: [left, right]},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{operator: :ends_with, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(%{op: op, name: name, right: right}, uuid_fields, cql_types) do
-    filter_to_cql(%{operator: op, left: %{name: name}, right: right}, uuid_fields, cql_types)
   end
 
   def filter_to_cql(%Ash.Query.Ref{attribute: attribute}, _uuid_fields, _cql_types) do
@@ -902,12 +894,6 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   # now(), today(), ago(), from_now() are evaluated client-side by Ash before
   # reaching the data layer. They arrive as raw DateTime/Date values.
   # The catch-all filter_to_cql already handles these as parameterized values.
-
-  # ── Ash.Query.Operator.Has → CQL CONTAINS ───────────────────────────────
-  # has(collection_column, value) → collection_column CONTAINS value
-  def filter_to_cql(%Ash.Query.Operator.Has{left: left, right: right}, uuid_fields, cql_types) do
-    filter_to_cql(%{operator: :has, left: left, right: right}, uuid_fields, cql_types)
-  end
 
   # ── Ash.Query.Operator.Overlaps → CQL CONTAINS (single-value only) ──────
   # overlaps(collection_column, [a, b]) → only single-value supported in CQL.
@@ -944,24 +930,6 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     end
   end
 
-  def filter_to_cql(%Ash.Filter{expression: expression}, uuid_fields, cql_types) do
-    filter_to_cql(expression, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(
-        %Ash.Query.BooleanExpression{op: op, left: left, right: right},
-        uuid_fields,
-        cql_types
-      ) do
-    filter_to_cql(%{op: op, left: left, right: right}, uuid_fields, cql_types)
-  end
-
-  def filter_to_cql(%{expression: expression}, uuid_fields, cql_types) do
-    expression
-    |> filter_to_cql(uuid_fields, cql_types)
-    |> maybe_iodata_to_binary()
-  end
-
   # An AND combines its operands, but if one operand contains an OR that must
   # be split into two queries, the OTHER operand must be preserved in both split
   # branches — otherwise the AND conjunct is silently dropped and the query
@@ -987,11 +955,6 @@ defmodule AshScylla.DataLayer.QueryBuilder do
         {[left_cql, " AND ", right_cql], left_params ++ right_params}
     end
     |> maybe_iodata_to_binary()
-  end
-
-  # ── Plain %{op: ...} expression maps (e.g. from or_split / and_with_all) ──
-  def filter_to_cql(%{op: op, left: left, right: right}, uuid_fields, cql_types) do
-    filter_to_cql(%{operator: op, left: left, right: right}, uuid_fields, cql_types)
   end
 
   def filter_to_cql(%{operator: op, left: left, right: right}, uuid_fields, cql_types) do
@@ -1031,6 +994,14 @@ defmodule AshScylla.DataLayer.QueryBuilder do
     # The value is emitted raw; connection.typed_params infers the correct type.
     {"?", [unknown]}
   end
+
+  defp canonical_string_operator(name) when name in [:starts_with, :string_starts_with],
+    do: :starts_with
+
+  defp canonical_string_operator(name) when name in [:ends_with, :string_ends_with],
+    do: :ends_with
+
+  defp canonical_string_operator(:contains), do: :contains
 
   defp translate_operator_clause(
          :or,
@@ -1171,24 +1142,7 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   end
 
   defp raw_comparison_cql(op, raw_value, left_cql, left_params, name, uuid_fields, cql_types) do
-    cql_op =
-      case Map.fetch(@operator_mapping, op) do
-        {:ok, cql_op} ->
-          cql_op
-
-        :error ->
-          # Falling back to `=` here would silently change the meaning of the
-          # filter: an operator CQL cannot express would become an equality
-          # test and quietly return the wrong rows. The operator is rejected
-          # instead.
-          raise AshScylla.Error,
-            message:
-              "The operator `#{inspect(op)}` cannot be expressed in CQL. " <>
-                "Supported operators are: " <>
-                "#{Enum.map_join(Map.keys(@operator_mapping), ", ", &inspect/1)}."
-      end
-
-    cql_val = Map.get(@operator_values, op, "?")
+    {cql_op, cql_val} = operator_fragments!(op)
 
     {"#{left_cql} #{cql_op} #{cql_val}",
      left_params ++ [typed_param(name, raw_value, uuid_fields, cql_types)]}
@@ -1759,7 +1713,7 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   # Attempt to rewrite an OR-of-eq on the same field to IN (CQL doesn't support OR).
   # Returns {:ok, {field_name, values}} or :error.
   @doc false
-  @spec rewrite_or_to_in(term(), term()) :: {:ok, {atom(), list()}} | :error
+  @spec rewrite_or_to_in(term(), term()) :: {:ok, {atom(), [any(), ...]}} | :error
   def rewrite_or_to_in(left, right) do
     left = deeply_unwrap_expr(left)
     right = deeply_unwrap_expr(right)
@@ -1879,7 +1833,7 @@ defmodule AshScylla.DataLayer.QueryBuilder do
   defp to_raw_string(v), do: v
 
   @doc false
-  @spec secondary_index_scan?(term(), list()) :: boolean()
+  @spec secondary_index_scan?(atom(), list()) :: boolean()
   def secondary_index_scan?(resource, filters) do
     pk_columns =
       if Info.resource?(resource) do

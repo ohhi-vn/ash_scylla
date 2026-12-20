@@ -9,6 +9,12 @@ defmodule AshScylla.DataLayer.QueryBuilderCoverageTest do
 
   alias AshScylla.DataLayer.QueryBuilder
 
+  # Routes a deliberately mistyped value through a `term()`-typed helper so
+  # the compiler does not (correctly) reject the call site at compile time;
+  # the runtime error path is what these tests exercise.
+  @spec as_term(term()) :: term()
+  defp as_term(value), do: value
+
   defmodule QbmIdxResource do
     @moduledoc false
     def __ash_scylla__(:secondary_indexes),
@@ -315,7 +321,7 @@ defmodule AshScylla.DataLayer.QueryBuilderCoverageTest do
 
     test "filter_to_cql!/3 raises ArgumentError on unknown filters" do
       assert_raise ArgumentError, ~r/Unknown filter expression/, fn ->
-        QueryBuilder.filter_to_cql!(fn -> :ok end, %MapSet{}, %{})
+        QueryBuilder.filter_to_cql!(as_term(fn -> :ok end), %MapSet{}, %{})
       end
     end
   end

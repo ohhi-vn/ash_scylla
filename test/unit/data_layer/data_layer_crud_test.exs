@@ -530,7 +530,7 @@ defmodule AshScylla.DataLayer.CrudTest do
         | filters: [%{operator: :eq, left: %{name: :status}, right: %{value: "active"}}]
       }
 
-      assert DataLayer.destroy_query(query, changeset(%{}), [], Resource) == :ok
+      assert DataLayer.destroy_query(query, changeset(%{}), Resource, []) == :ok
 
       assert_receive {:ash_scylla_query, delete_query, ["active"], opts}
       assert delete_query == "DELETE FROM test_ks.crud_items WHERE status = ? ALLOW FILTERING"

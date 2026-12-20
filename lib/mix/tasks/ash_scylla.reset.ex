@@ -182,7 +182,7 @@ defmodule Mix.Tasks.AshScylla.Reset do
       %AshScylla.Connection{} ->
         # Session was released but the connection is alive; re-bind it to the
         # (recreated) keyspace.
-        AshScylla.Connection.reconnect_keyspace(repo)
+        _ = AshScylla.Connection.reconnect_keyspace(repo)
         :ok
 
       nil ->

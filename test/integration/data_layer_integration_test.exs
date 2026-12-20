@@ -755,7 +755,6 @@ defmodule AshScylla.DataLayer.IntegrationTest do
       }
 
       {cql, _params} = QueryBuilder.filter_to_cql(filter, %MapSet{}, %{})
-      encoded = Enum.map(["active", 42, 3.5], &encode_param/1)
 
       full_cql = "SELECT * FROM ash_scylla_dl_test.items WHERE #{cql} ALLOW FILTERING"
       result = xq(conn, full_cql, ["active", 42, 3.5])

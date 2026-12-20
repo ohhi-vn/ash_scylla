@@ -51,7 +51,7 @@ defmodule AshScylla.DataLayerFakeRepoTest do
       Agent.update(__MODULE__, fn q -> :queue.in(response, q) end)
     end
 
-    def query(_query, _params, opts \\ []) do
+    def query(query, params, opts \\ []) do
       case Agent.get_and_update(__MODULE__, fn q ->
              case :queue.out(q) do
                # Function responses are sticky: they stay queued so a single
@@ -66,7 +66,7 @@ defmodule AshScylla.DataLayerFakeRepoTest do
                  {{:error, :no_scripted_response}, q}
              end
            end) do
-        fun when is_function(fun, 3) -> fun.(_query, _params, opts)
+        fun when is_function(fun, 3) -> fun.(query, params, opts)
         response -> response
       end
     end
@@ -520,6 +520,194 @@ defmodule AshScylla.DataLayerFakeRepoTest do
                ^uuid -> true
                _ -> false
              end)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Conditional writes (changeset filter)
+  # ---------------------------------------------------------------------------
+
+  describe "conditional writes (changeset filter)" do
+    defp filtered_update_changeset(filter) do
+      %Ash.Changeset{
+        attributes: %{name: "updated"},
+        filter: filter,
+        atomics: [],
+        casted_attributes: %{},
+        data: %CoverageCrudResource{id: @uuid}
+      }
+    end
+
+    defp filtered_destroy_changeset(filter) do
+      %Ash.Changeset{
+        attributes: %{id: @uuid},
+        filter: filter,
+        atomics: [],
+        casted_attributes: %{}
+      }
+    end
+
+    @table_columns [{"coverage_ks", "coverage_crud", "id", :uuid}]
+
+    test "an update applies when the filter still matches" do
+      FakeCoverageRepo.enqueue([
+        page([[1]]),
+        page([[true]]),
+        page([[@uuid]], @table_columns)
+      ])
+
+      changeset =
+        filtered_update_changeset(%{
+          operator: :eq,
+          left: %{name: :id},
+          right: %{value: @uuid}
+        })
+
+      assert {:ok, record} = DataLayer.update(CoverageCrudResource, changeset)
+      assert record.id == @uuid
+    end
+
+    test "an update is rejected when the filter no longer matches" do
+      FakeCoverageRepo.enqueue([page([])])
+
+      changeset =
+        filtered_update_changeset(%{
+          operator: :eq,
+          left: %{name: :id},
+          right: %{value: @uuid}
+        })
+
+      assert {:error, %Ash.Error.Changes.StaleRecord{}} =
+               DataLayer.update(CoverageCrudResource, changeset)
+    end
+
+    test "an empty filter list behaves like no filter" do
+      FakeCoverageRepo.enqueue([
+        page([[true]]),
+        page([[@uuid]], @table_columns)
+      ])
+
+      assert {:ok, _record} =
+               DataLayer.update(CoverageCrudResource, filtered_update_changeset([]))
+    end
+
+    test "a non-equality filter is refused" do
+      changeset =
+        filtered_update_changeset(%{
+          operator: :gt,
+          left: %{name: :id},
+          right: %{value: @uuid}
+        })
+
+      assert_raise AshScylla.Error, ~r/only be conditional on an equality/, fn ->
+        DataLayer.update(CoverageCrudResource, changeset)
+      end
+    end
+
+    test "a filter that is not a condition is refused" do
+      assert_raise AshScylla.Error, ~r/has to be an equality condition/, fn ->
+        DataLayer.update(CoverageCrudResource, filtered_update_changeset(:junk))
+      end
+    end
+
+    test "a filter naming no column is refused" do
+      changeset =
+        filtered_update_changeset(%{
+          operator: :eq,
+          left: %{weird: true},
+          right: %{value: @uuid}
+        })
+
+      assert_raise AshScylla.Error, ~r/has to name a column/, fn ->
+        DataLayer.update(CoverageCrudResource, changeset)
+      end
+    end
+
+    test "a filter comparing against a non-literal is refused" do
+      changeset =
+        filtered_update_changeset(%{
+          operator: :eq,
+          left: %{name: :id},
+          right: %{not_value: true}
+        })
+
+      assert_raise AshScylla.Error, ~r/compare against a literal value/, fn ->
+        DataLayer.update(CoverageCrudResource, changeset)
+      end
+    end
+
+    test "a reference with an atom attribute names the column" do
+      FakeCoverageRepo.enqueue([
+        page([[1]]),
+        page([[true]]),
+        page([[@uuid]], @table_columns)
+      ])
+
+      changeset =
+        filtered_update_changeset(%{
+          operator: :eq,
+          left: %Ash.Query.Ref{attribute: :id},
+          right: %{value: @uuid}
+        })
+
+      assert {:ok, _record} = DataLayer.update(CoverageCrudResource, changeset)
+    end
+
+    test "a nested condition names the column" do
+      FakeCoverageRepo.enqueue([
+        page([[1]]),
+        page([[true]]),
+        page([[@uuid]], @table_columns)
+      ])
+
+      changeset =
+        filtered_update_changeset(%{
+          operator: :eq,
+          left: %{left: %{name: :id}},
+          right: %{value: @uuid}
+        })
+
+      assert {:ok, _record} = DataLayer.update(CoverageCrudResource, changeset)
+    end
+
+    test "a raw literal filter value is accepted" do
+      FakeCoverageRepo.enqueue([
+        page([[1]]),
+        page([[true]]),
+        page([[@uuid]], @table_columns)
+      ])
+
+      changeset =
+        filtered_update_changeset(%{operator: :eq, left: %{name: :id}, right: @uuid})
+
+      assert {:ok, _record} = DataLayer.update(CoverageCrudResource, changeset)
+    end
+
+    test "a delete applies when the filter still matches" do
+      FakeCoverageRepo.enqueue([page([[1]]), page([[true]])])
+
+      changeset =
+        filtered_destroy_changeset(%{
+          operator: :eq,
+          left: %{name: :id},
+          right: %{value: @uuid}
+        })
+
+      assert :ok = DataLayer.destroy(CoverageCrudResource, changeset)
+    end
+
+    test "a delete is rejected when the filter no longer matches" do
+      FakeCoverageRepo.enqueue([page([])])
+
+      changeset =
+        filtered_destroy_changeset(%{
+          operator: :eq,
+          left: %{name: :id},
+          right: %{value: @uuid}
+        })
+
+      assert {:error, %Ash.Error.Changes.StaleRecord{}} =
+               DataLayer.destroy(CoverageCrudResource, changeset)
     end
   end
 

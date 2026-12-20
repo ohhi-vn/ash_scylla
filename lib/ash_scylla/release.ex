@@ -95,24 +95,25 @@ defmodule AshScylla.Release do
 
       AshScylla.Release.migrate(MyApp.Repo, [MyApp.Repo], dry_run: true)
   """
-  @spec migrate(module(), [module()], keyword()) :: :ok | {:error, term()}
+  @spec migrate(module(), [module()], keyword()) :: :ok | {:error, String.t()}
   def migrate(repo, all_repos, opts \\ []) do
     Logger.info("AshScylla.Release: Starting migration for #{inspect(repo)}")
 
     # Auto-create keyspace if requested. This must happen before resource
     # migration since table/index/view CQL requires the keyspace to exist.
-    if Keyword.get(opts, :create_keyspace, true) do
-      Logger.info("AshScylla.Release: Creating keyspace for #{inspect(repo)}")
+    _ =
+      if Keyword.get(opts, :create_keyspace, true) do
+        Logger.info("AshScylla.Release: Creating keyspace for #{inspect(repo)}")
 
-      case create_keyspace(repo, opts) do
-        :ok ->
-          Logger.info("AshScylla.Release: Keyspace ready")
+        case create_keyspace(repo, opts) do
+          :ok ->
+            Logger.info("AshScylla.Release: Keyspace ready")
 
-        {:error, reason} ->
-          Logger.error("AshScylla.Release: Failed to create keyspace: #{inspect(reason)}")
-          {:error, "Keyspace creation failed: #{inspect(reason)}"}
+          {:error, reason} ->
+            Logger.error("AshScylla.Release: Failed to create keyspace: #{inspect(reason)}")
+            {:error, "Keyspace creation failed: #{inspect(reason)}"}
+        end
       end
-    end
 
     resources = find_resources(all_repos, opts)
 
@@ -163,7 +164,7 @@ defmodule AshScylla.Release do
 
       AshScylla.Release.rollback(MyApp.Repo, 20240101000000, [MyApp.Repo])
   """
-  @spec rollback(module(), non_neg_integer() | String.t(), [module()]) :: :ok | {:error, term()}
+  @spec rollback(module(), non_neg_integer() | String.t(), [module()]) :: :ok
   def rollback(repo, version, _all_repos) do
     Logger.info("AshScylla.Release: Rolling back #{inspect(repo)} to version #{version}")
 

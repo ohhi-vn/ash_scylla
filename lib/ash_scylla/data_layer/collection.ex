@@ -65,7 +65,7 @@ defmodule AshScylla.DataLayer.Collection do
       iex> AshScylla.DataLayer.Collection.encode(%{"k" => "v"}, :map, key_type: :text, value_type: :text)
       %{"k" => "v"}
   """
-  @spec encode(term(), atom(), keyword()) :: term()
+  @spec encode(term(), :list | :map | :set, keyword()) :: term()
   def encode(value, :list, opts) do
     if Keyword.get(opts, :frozen, false) do
       value |> List.to_tuple()
@@ -110,7 +110,7 @@ defmodule AshScylla.DataLayer.Collection do
       iex> AshScylla.DataLayer.Collection.decode({"k", "v"}, :map, frozen: true)
       %{"k" => "v"}
   """
-  @spec decode(term(), atom(), keyword()) :: term()
+  @spec decode(term(), :list | :map | :set, keyword()) :: term()
   def decode(value, :list, opts) do
     if Keyword.get(opts, :frozen, false) do
       Tuple.to_list(value)
@@ -358,7 +358,7 @@ defmodule AshScylla.DataLayer.Collection do
       iex> AshScylla.DataLayer.Collection.collection_type_to_cql(:list, element_type: :text, frozen: true)
       "FROZEN<LIST<TEXT>>"
   """
-  @spec collection_type_to_cql(atom(), keyword()) :: String.t()
+  @spec collection_type_to_cql(:list | :map | :set, keyword()) :: nonempty_binary()
   def collection_type_to_cql(:list, opts) do
     element_type = cql_element_type(Keyword.get(opts, :element_type, :text))
     inner = "LIST<#{element_type}>"
@@ -431,7 +431,7 @@ defmodule AshScylla.DataLayer.Collection do
       iex> AshScylla.DataLayer.Collection.optimize_for_storage(["a", "b"], :list, element_type: :text)
       ["a", "b"]
   """
-  @spec optimize_for_storage(term(), atom(), keyword()) :: term()
+  @spec optimize_for_storage(term(), :list | :map | :set, keyword()) :: term()
   def optimize_for_storage(value, :set, opts) do
     sorted = Enum.sort(value)
 

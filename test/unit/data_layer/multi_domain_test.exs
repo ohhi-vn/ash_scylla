@@ -11,72 +11,15 @@ defmodule AshScylla.DataLayer.MultiDomainTest do
 
   alias AshScylla.DataLayer
   alias AshScylla.DataLayer.Dsl
+  alias AshScylla.DataLayer.MultiDomainTest.DomainA
+  alias AshScylla.DataLayer.MultiDomainTest.DomainB
+  alias AshScylla.DataLayer.MultiDomainTest.RepoResolutionDomain
   alias AshScylla.DataLayer.SchemaUtils
 
   @domain_a AshScylla.TestDomain
   @domain_b AshScylla.SecondTestDomain
 
   # ── Same-short-name resources in different domains ────────────────────────
-
-  defmodule DomainA do
-    use Ash.Domain, otp_app: :ash_scylla, validate_config_inclusion?: false
-
-    resources do
-      resource(AshScylla.MultiDomainTest.DomainA.Stats)
-    end
-  end
-
-  defmodule DomainB do
-    use Ash.Domain, otp_app: :ash_scylla, validate_config_inclusion?: false
-
-    resources do
-      resource(AshScylla.MultiDomainTest.DomainB.Stats)
-    end
-  end
-
-  defmodule DomainA.Stats do
-    use Ash.Resource,
-      domain: AshScylla.MultiDomainTest.DomainA,
-      data_layer: AshScylla.DataLayer
-
-    import AshScylla.DataLayer.Dsl
-
-    scylla do
-      repo(AshScylla.TestRepo)
-      keyspace("ash_scylla_test")
-    end
-
-    attributes do
-      uuid_primary_key(:id)
-      attribute(:name, :string, public?: true)
-    end
-
-    actions do
-      defaults([:create, :read, :update, :destroy])
-    end
-  end
-
-  defmodule DomainB.Stats do
-    use Ash.Resource,
-      domain: AshScylla.MultiDomainTest.DomainB,
-      data_layer: AshScylla.DataLayer
-
-    import AshScylla.DataLayer.Dsl
-
-    scylla do
-      repo(AshScylla.TestRepo)
-      keyspace("ash_scylla_second_test")
-    end
-
-    attributes do
-      uuid_primary_key(:id)
-      attribute(:name, :string, public?: true)
-    end
-
-    actions do
-      defaults([:create, :read, :update, :destroy])
-    end
-  end
 
   # ── Domain/resource ownership ──────────────────────────────────────────────
 
@@ -220,36 +163,9 @@ defmodule AshScylla.DataLayer.MultiDomainTest do
 
   # ── The repository a resource is bound to ──────────────────────────────────
 
-  defmodule RepoResolutionDomain do
-    use Ash.Domain, otp_app: :ash_scylla, validate_config_inclusion?: false
-
-    resources do
-      resource(AshScylla.MultiDomainTest.RepoResolutionDomain.DeclaresRepo)
-    end
-  end
-
-  defmodule RepoResolutionDomain.DeclaresRepo do
-    @moduledoc false
-
-    use Ash.Resource,
-      domain: AshScylla.MultiDomainTest.RepoResolutionDomain,
-      data_layer: AshScylla.DataLayer
-
-    import AshScylla.DataLayer.Dsl
-
-    scylla do
-      repo(AshScylla.TestRepo)
-      keyspace("ash_scylla_test")
-    end
-
-    attributes do
-      uuid_primary_key(:id)
-    end
-
-    actions do
-      defaults([:create, :read])
-    end
-  end
+  # The repository fixtures live in
+  # `test/support/multi_domain_fixtures.ex` (compiled by Mix, so their
+  # cross-references verify in dependency order).
 
   defmodule AttributeRepoResource do
     @moduledoc false

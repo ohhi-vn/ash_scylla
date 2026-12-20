@@ -15,6 +15,24 @@ defmodule AshScylla.Search.StorageTest do
     end
   end
 
+  describe "create_post_field_terms_cql/1" do
+    test "generates valid CQL" do
+      cql = Storage.create_post_field_terms_cql("my_keyspace")
+
+      assert String.contains?(cql, "CREATE TABLE IF NOT EXISTS")
+      assert String.contains?(cql, "my_keyspace")
+      assert String.contains?(cql, "search_post_field_terms")
+      assert String.contains?(cql, "field text")
+      assert String.contains?(cql, "PRIMARY KEY ((field, term, shard), post_id)")
+    end
+
+    test "emits unqualified table names when the keyspace is nil" do
+      cql = Storage.create_post_field_terms_cql(nil)
+
+      assert String.contains?(cql, "CREATE TABLE IF NOT EXISTS \"search_post_field_terms\"")
+    end
+  end
+
   describe "create_post_fields_cql/1" do
     test "generates valid CQL" do
       cql = Storage.create_post_fields_cql("my_keyspace")
@@ -93,6 +111,33 @@ defmodule AshScylla.Search.StorageTest do
     end
   end
 
+  describe "phrase bigram helpers" do
+    test "bigram/2 joins adjacent tokens with the unit separator" do
+      assert Storage.bigram("phoenix", "framework") == "phoenix" <> <<0x1F>> <> "framework"
+    end
+
+    test "bigrams/1 returns adjacent pairs in order" do
+      assert Storage.bigrams(["a", "b", "c"]) == [
+               Storage.bigram("a", "b"),
+               Storage.bigram("b", "c")
+             ]
+    end
+
+    test "bigrams/1 is empty for short sequences" do
+      assert Storage.bigrams([]) == []
+      assert Storage.bigrams(["a"]) == []
+    end
+
+    test "bigram?/1 distinguishes synthetic from real terms" do
+      assert Storage.bigram?(Storage.bigram("phoenix", "framework"))
+      refute Storage.bigram?("phoenix")
+    end
+
+    test "unigrams/1 drops synthetic terms" do
+      assert Storage.unigrams(%{"a" => 2, Storage.bigram("a", "b") => 1}) == %{"a" => 2}
+    end
+  end
+
   describe "shard_for/2" do
     test "returns consistent shard for same term" do
       shard1 = Storage.shard_for("phoenix")
@@ -132,7 +177,7 @@ defmodule AshScylla.Search.StorageTest do
       end
 
       assert Storage.create_tables(CountingRepo, "test_ks") == :ok
-      assert :ets.lookup_element(:storage_stmt_count, :count, 2) == 3
+      assert :ets.lookup_element(:storage_stmt_count, :count, 2) == 4
       :ets.delete(:storage_stmt_count)
     end
 

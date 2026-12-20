@@ -1,8 +1,9 @@
 defmodule AshScylla.TestResourceNoTable do
   @moduledoc "Test resource without an explicit table name, for fallback code paths."
   use Ash.Resource,
-    domain: AshScylla.TestDomain,
-    data_layer: AshScylla.DataLayer
+    domain: nil,
+    data_layer: AshScylla.DataLayer,
+    validate_domain_inclusion?: false
 
   import AshScylla.DataLayer.Dsl
 

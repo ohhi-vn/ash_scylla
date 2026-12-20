@@ -35,7 +35,7 @@ defmodule AshScylla.Search.Query.PlannerPreparedTest do
     end
 
     # Plain (unprepared) fallback execution.
-    def query(cql, [term]) when is_binary(cql) do
+    def query(cql, [_term]) when is_binary(cql) do
       send(self(), {:executed_unprepared, cql})
       {:ok, %{rows: []}}
     end
@@ -46,6 +46,11 @@ defmodule AshScylla.Search.Query.PlannerPreparedTest do
       send(self(), {:executed_unprepared, cql})
       {:ok, %{rows: []}}
     end
+  end
+
+  defmodule MapResultPreparableRepo do
+    def prepare(_cql, _opts), do: {:ok, %Xandra.Prepared{}}
+    def query(%Xandra.Prepared{}, _params, _opts), do: {:ok, %{rows: [["p1", 2]]}}
   end
 
   setup do
@@ -86,6 +91,13 @@ defmodule AshScylla.Search.Query.PlannerPreparedTest do
     assert drain_cql()
            |> Enum.any?(&String.contains?(&1, "search_post_terms")),
            "posting fetch must be executed unprepared"
+  end
+
+  test "a prepared fetch returning a plain map result is normalized" do
+    {:ok, ast} = Parser.parse("phoenix")
+
+    assert Planner.plan(MapResultPreparableRepo, "ks", ast, num_shards: 1) ==
+             {:ok, %{"p1" => [{"phoenix", 2}]}}
   end
 
   defp drain_cql(acc \\ []) do

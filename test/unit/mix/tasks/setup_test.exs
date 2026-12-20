@@ -1,8 +1,6 @@
 defmodule Mix.Tasks.AshScylla.SetupTest do
   use ExUnit.Case, async: true
 
-  import ExUnit.CaptureIO
-
   describe "Mix.Tasks.AshScylla.Setup" do
     test "task module exists" do
       assert Code.ensure_loaded?(Mix.Tasks.AshScylla.Setup)

@@ -12,8 +12,6 @@ defmodule AshScylla.EdgeCases.ReadCompletenessTest do
 
   use ExUnit.Case, async: false
 
-  require Logger
-
   alias AshScylla.PagedReadRepo
   alias AshScylla.PagedReadResource
 
@@ -51,20 +49,20 @@ defmodule AshScylla.EdgeCases.ReadCompletenessTest do
       if is_pid(conn) and Process.alive?(conn) do
         try do
           Xandra.stop(conn)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
 
       if started_repo and Process.whereis(PagedReadRepo) do
         try do
           AshScylla.Connection.stop(PagedReadRepo)
-        catch
-          :exit, _reason -> :ok
         rescue
           _error -> :ok
+        catch
+          :exit, _reason -> :ok
         end
       end
     end)
@@ -147,6 +145,18 @@ defmodule AshScylla.EdgeCases.ReadCompletenessTest do
       seed(3)
 
       assert length(read_all()) == 3
+    end
+  end
+
+  describe "a heavy read" do
+    test "120 rows spanning two dozen server pages come back exactly once each" do
+      seed(120)
+
+      records = read_all()
+
+      assert length(records) == 120
+      assert records |> Enum.map(& &1.seq) |> Enum.sort() == Enum.to_list(1..120)
+      assert records |> Enum.map(& &1.id) |> Enum.uniq() |> length() == 120
     end
   end
 end

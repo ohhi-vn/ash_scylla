@@ -1,18 +1,22 @@
 defmodule AshScylla.Search.Analyzer.Stemmer do
   @moduledoc """
-  A simplified Porter stemming algorithm for English.
+  Porter stemming algorithm for English.
 
   Reduces words to their root form:
     * "running" → "run"
     * "runner"  → "run"
     * "runs"    → "run"
 
-  This is not a full Porter stemmer but covers the most common English
-  suffixes. It is good enough for practical search use cases while
-  keeping the implementation simple and fast.
+  Implements the five Porter steps with the standard measure conditions:
+  step 2/3 replacements require `m > 0`, step 4 deletions require `m > 1`
+  (with `-ion` only removed after `s`/`t`), and step 5 applies the usual
+  final-`e` and double-`l` rules.
 
-  For production use with other languages, consider integrating a
-  purpose-built stemming library.
+  One deliberate extension beyond the original algorithm: step 1b also
+  strips `-er`, so agent nouns ("runner") conflate with their verb forms
+  ("running", "runs").
+
+  Terms in scripts the English rules do not apply to pass through unchanged.
   """
 
   @doc """
@@ -83,15 +87,15 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
   end
 
   # Step 1b: Handle -ed and -ing
-  #   (m>0) eed  → ee    (feed → feed, agreed → agree)
+  #   (m>0) eed  → ee    (feed → feed, agreed → agre)
   #   (v*)  ed   → ""    (plastered → plaster)
   #   (v*)  ing  → ""    (motoring → motor)
+  #   (v*)  er   → ""    (runner → run)  [extension, not in the original]
 
   defp step_1b(word) do
-    stem = String.replace_suffix(word, "eed", "")
-
     if String.ends_with?(word, "eed") and byte_size(word) > 3 do
-      # (m>0) eed → ee (feed → feed, agreed → agree)
+      stem = String.replace_suffix(word, "eed", "")
+      # (m>0) eed → ee (feed → feed, agreed → agre)
       if measure(stem) > 0, do: stem <> "ee", else: word
     else
       case matching_step_1b_suffix(word) do
@@ -108,7 +112,7 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
   # Each rule also requires the resulting stem to contain a vowel:
   #   (v*) ed   → ""    (plastered → plaster)
   #   (v*) ing  → ""    (motoring → motor)
-  #   (v*) er   → ""    (hover → hov)
+  #   (v*) er   → ""    (runner → run)
   @step_1b_suffixes [{"ed", 0}, {"ing", 4}, {"er", 3}]
 
   defp matching_step_1b_suffix(word) do
@@ -130,7 +134,7 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
         stem <> "e"
 
       double_consonant_ending?(stem) and not String.ends_with?(stem, ["l", "s", "z"]) ->
-        String.slice(stem, 0..(byte_size(stem) - 2))
+        drop_last(stem)
 
       measure(stem) == 1 and cvc_ending?(stem) ->
         stem <> "e"
@@ -144,21 +148,20 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
   #   (v*) y → i    (happy → happi)
 
   defp step_1c(word) do
-    if String.ends_with?(word, "y") and byte_size(word) > 2 and
-         contains_vowel?(String.replace_suffix(word, "y", "")) do
+    if String.ends_with?(word, "y") and contains_vowel?(String.replace_suffix(word, "y", "")) do
       String.replace_suffix(word, "y", "i")
     else
       word
     end
   end
 
-  # Step 2: Handle double suffixes
+  # Step 2: Handle double suffixes (all require m > 0)
   #   ational → ate   (relational → relate)
   #   tional  → tion  (conditional → condition)
   #   enci    → ence  (valenci → valence)
   #   anci    → ance  (hesitanci → hesitance)
   #   izer    → ize   (digitizer → digitize)
-  #   abli    → able  (conformabli → conformable)
+  #   bli     → ble   (conformabli → conformable)
   #   alli    → al    (radicalli → radical)
   #   entli   → ent   (differentli → different)
   #   eli     → e     (vileli → vile)
@@ -166,13 +169,14 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
   #   ization → ize   (vietnamization → vietnamize)
   #   ation   → ate   (predication → predicate)
   #   ator    → ate   (operator → operate)
-  #   alism   → al    (ationalism → ational)
+  #   alism   → al    (feudalism → feudal)
   #   iveness → ive   (decisiveness → decisive)
   #   fulness → ful   (hopefulness → hopeful)
   #   ousness → ous   (callousness → callous)
-  #   aliti   → al    (formalities → formal)
-  #   iviti   → ive   (sensitivities → sensitive)
+  #   aliti   → al    (formaliti → formal)
+  #   iviti   → ive   (sensitiviti → sensitive)
   #   biliti  → ble   (sensibiliti → sensible)
+  #   logi    → log   (analogi → analog)
 
   @step_2_suffixes [
     {"ational", "ate"},
@@ -180,7 +184,7 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
     {"enci", "ence"},
     {"anci", "ance"},
     {"izer", "ize"},
-    {"abli", "able"},
+    {"bli", "ble"},
     {"alli", "al"},
     {"entli", "ent"},
     {"eli", "e"},
@@ -194,12 +198,13 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
     {"ousness", "ous"},
     {"aliti", "al"},
     {"iviti", "ive"},
-    {"biliti", "ble"}
+    {"biliti", "ble"},
+    {"logi", "log"}
   ]
 
   defp step_2(word), do: apply_suffix_rules(word, @step_2_suffixes)
 
-  # Step 3: Handle more suffixes
+  # Step 3: Handle more suffixes (all require m > 0)
   @step_3_suffixes [
     {"icate", "ic"},
     {"ative", ""},
@@ -212,29 +217,45 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
 
   defp step_3(word), do: apply_suffix_rules(word, @step_3_suffixes)
 
-  # Shared suffix-replacement rule for steps 2 and 3: replace the first matching
-  # suffix (longest-first lists) when the stem has a non-zero measure.
+  # Shared suffix-replacement rule for steps 2 and 3: only the longest
+  # matching suffix is considered; if its stem has measure zero the word is
+  # left unchanged (shorter suffixes are not retried).
   defp apply_suffix_rules(word, suffixes) do
-    Enum.find_value(suffixes, word, fn {suffix, replacement} ->
-      if String.ends_with?(word, suffix) and byte_size(word) > byte_size(suffix) do
+    case find_matching_suffix(word, suffixes) do
+      nil ->
+        word
+
+      {suffix, replacement} ->
         stem = String.replace_suffix(word, suffix, "")
-        if measure(stem) > 0, do: stem <> replacement
-      end
+        if measure(stem) > 0, do: stem <> replacement, else: word
+    end
+  end
+
+  defp find_matching_suffix(word, suffixes) do
+    suffixes
+    |> Enum.sort_by(fn {suffix, _replacement} -> byte_size(suffix) end, :desc)
+    |> Enum.find(fn {suffix, _replacement} ->
+      String.ends_with?(word, suffix) and byte_size(word) > byte_size(suffix)
     end)
   end
 
-  # Step 4: Handle deletion suffixes
+  # Step 4: Handle deletion suffixes (all require m > 1)
   @step_4_suffixes ~w(al ance ence er ic able ible ant ement ment ent ism ate iti ous ive ize ion ou)
 
   defp step_4(word) do
-    suffixes = Enum.sort_by(@step_4_suffixes, &byte_size/1, :desc)
+    case find_matching_suffix(word, Enum.map(@step_4_suffixes, &{&1, nil})) do
+      nil ->
+        word
 
-    Enum.find_value(suffixes, word, fn suffix ->
-      if String.ends_with?(word, suffix) and byte_size(word) > byte_size(suffix) + 1 do
+      {suffix, nil} ->
         stem = String.replace_suffix(word, suffix, "")
-        if measure(stem) > 1, do: stem
-      end
-    end)
+
+        if measure(stem) > 1 and (suffix != "ion" or String.ends_with?(stem, ["s", "t"])) do
+          stem
+        else
+          word
+        end
+    end
   end
 
   # Step 5a: Remove final e
@@ -256,7 +277,7 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
 
   defp step_5b(word) do
     if measure(word) > 1 and double_consonant_ending?(word) and String.ends_with?(word, "l") do
-      String.slice(word, 0..(byte_size(word) - 2))
+      drop_last(word)
     else
       word
     end
@@ -264,33 +285,52 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
 
   # Helpers
 
+  # m is the number of (VC) sequences in the word's consonant/vowel pattern,
+  # i.e. the number of vowel→consonant boundaries: [C](VC)^m[V].
+  #
+  #   m("trouble") = 1   (trou-ble: only "u"→"b")
+  #   m("adopt")   = 2   (a-d, o-p)
   defp measure(word) do
-    word
-    |> String.graphemes()
-    |> Enum.reduce({0, nil}, fn char, {count, last_type} ->
-      type = if vowel_char?(char), do: :v, else: :c
-      inc = if last_type == :c and type == :v, do: 1, else: 0
+    chars = String.graphemes(word)
+
+    chars
+    |> Enum.with_index()
+    |> Enum.reduce({0, nil}, fn {_char, i}, {count, last_type} ->
+      type = if consonant?(chars, i), do: :c, else: :v
+      inc = if last_type == :v and type == :c, do: 1, else: 0
       {count + inc, type}
     end)
     |> elem(0)
+  end
+
+  # Consonant test matching the reference implementation: a letter is a
+  # consonant unless it is a plain vowel; `y` is a consonant at the start of a
+  # word and otherwise the opposite of the preceding letter.
+  defp consonant?(chars, index) do
+    case Enum.at(chars, index) do
+      "y" -> index == 0 or not consonant?(chars, index - 1)
+      char -> not vowel_char?(char)
+    end
   end
 
   defp vowel_char?(<<c::utf8>>) when c in ~c"aeiou", do: true
   defp vowel_char?(<<c::utf8>>) when c in ~c"AEIOU", do: true
   defp vowel_char?(_), do: false
 
-  defp consonant_char?(char), do: not vowel_char?(char)
-
   defp contains_vowel?(word) do
-    String.match?(word, ~r/[aeiouAEIOU]/u)
+    chars = String.graphemes(word)
+    Enum.with_index(chars) |> Enum.any?(fn {_char, i} -> not consonant?(chars, i) end)
   end
+
+  defp drop_last(word), do: String.slice(word, 0, String.length(word) - 1)
 
   defp double_consonant_ending?(word) do
     case String.length(word) do
       len when len >= 2 ->
-        a = String.at(word, len - 2)
-        b = String.at(word, len - 1)
-        a == b and consonant_char?(a)
+        chars = String.graphemes(word)
+        a = Enum.at(chars, len - 2)
+        b = Enum.at(chars, len - 1)
+        a == b and consonant?(chars, len - 1)
 
       _ ->
         false
@@ -300,12 +340,11 @@ defmodule AshScylla.Search.Analyzer.Stemmer do
   defp cvc_ending?(word) do
     case String.length(word) do
       len when len >= 3 ->
-        a = String.at(word, len - 3)
-        b = String.at(word, len - 2)
-        c = String.at(word, len - 1)
+        chars = String.graphemes(word)
+        c = Enum.at(chars, len - 1)
 
-        consonant_char?(a) and vowel_char?(b) and consonant_char?(c) and
-          c not in ~w(w x y)
+        consonant?(chars, len - 3) and not consonant?(chars, len - 2) and
+          consonant?(chars, len - 1) and c not in ~w(w x y)
 
       _ ->
         false

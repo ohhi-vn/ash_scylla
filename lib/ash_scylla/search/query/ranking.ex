@@ -19,6 +19,15 @@ defmodule AshScylla.Search.Query.Ranking do
     * k1 = term frequency saturation (default 1.2)
     * b = length normalization (default 0.75)
 
+  ## Phrase terms
+
+  Phrase bigrams (synthetic terms joining adjacent tokens) arrive in the
+  result's term scores alongside ordinary terms. They have no document
+  frequency of their own, so `:tfidf`/`:bm25` score each matched bigram as
+  its frequency scaled by the average IDF of its two constituent terms. The
+  default `:tf` strategy simply accumulates the bigram frequency, so an
+  adjacent in-order phrase always scores above the same words scattered.
+
   ## Document length limitation
 
   The inverted index does not store full document lengths. When `:doc_lengths`
@@ -27,6 +36,8 @@ defmodule AshScylla.Search.Query.Ranking do
   pass `%{post_id => length}` via the `:doc_lengths` option (lengths measured
   with the same analysis used at indexing time).
   """
+
+  alias AshScylla.Search.Storage
 
   @type result :: {String.t(), float(), [{String.t(), non_neg_integer()}]}
 
@@ -92,13 +103,18 @@ defmodule AshScylla.Search.Query.Ranking do
 
     results
     |> Enum.map(fn {post_id, term_scores} ->
+      # Single pass: ordinary terms score by IDF × tf, phrase bigrams score by
+      # tf × the average IDF of their constituents.
       score =
-        term_scores
-        |> Enum.map(fn {term, tf} ->
-          df = Map.get(doc_freqs, term, 1)
-          max(idf(total_docs, df), 0.0) * tf
+        Enum.reduce(term_scores, 0.0, fn {term, tf}, acc ->
+          case Storage.split_bigram(term) do
+            {left, right} ->
+              acc + bigram_weight(left, right, tf, doc_freqs, total_docs)
+
+            nil ->
+              acc + max(idf(total_docs, Map.get(doc_freqs, term, 1)), 0.0) * tf
+          end
         end)
-        |> Enum.sum()
 
       {post_id, score, term_scores}
     end)
@@ -115,13 +131,16 @@ defmodule AshScylla.Search.Query.Ranking do
 
     results
     |> Enum.map(fn {post_id, term_scores} ->
+      {unigrams, bigrams} = split_phrase_terms(term_scores)
+
+      # Synthetic bigrams are not part of the document's real length.
       doc_length =
         Map.get_lazy(doc_lengths, post_id, fn ->
-          Enum.sum(Enum.map(term_scores, &elem(&1, 1)))
+          Enum.sum(Enum.map(unigrams, &elem(&1, 1)))
         end)
 
       score =
-        term_scores
+        unigrams
         |> Enum.map(fn {term, tf} ->
           df = Map.get(doc_freqs, term, 1)
           idf_val = max(idf(total_docs, df), 0.0)
@@ -132,9 +151,31 @@ defmodule AshScylla.Search.Query.Ranking do
           idf_val * bm25
         end)
         |> Enum.sum()
+        |> Kernel.+(phrase_bonus(bigrams, doc_freqs, total_docs))
 
       {post_id, score, term_scores}
     end)
     |> Enum.sort_by(&elem(&1, 1), :desc)
+  end
+
+  defp split_phrase_terms(term_scores) do
+    Enum.split_with(term_scores, fn {term, _tf} -> not Storage.bigram?(term) end)
+  end
+
+  # Each matched bigram contributes its frequency scaled by the average IDF of
+  # its constituent terms; bigrams themselves carry no document frequency.
+  defp phrase_bonus(bigrams, doc_freqs, total_docs) do
+    Enum.reduce(bigrams, 0.0, fn {bigram, tf}, acc ->
+      case Storage.split_bigram(bigram) do
+        {left, right} -> acc + bigram_weight(left, right, tf, doc_freqs, total_docs)
+        nil -> acc
+      end
+    end)
+  end
+
+  defp bigram_weight(left, right, tf, doc_freqs, total_docs) do
+    idf_left = max(idf(total_docs, Map.get(doc_freqs, left, 1)), 0.0)
+    idf_right = max(idf(total_docs, Map.get(doc_freqs, right, 1)), 0.0)
+    tf * (idf_left + idf_right) / 2
   end
 end

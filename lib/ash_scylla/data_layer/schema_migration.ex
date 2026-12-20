@@ -192,7 +192,8 @@ defmodule AshScylla.DataLayer.SchemaMigration do
   - `:keyspace` - Override keyspace (defaults to repo keyspace)
   - `:dry_run` - If true, only log statements without executing
   """
-  @spec migrate(module(), module(), keyword()) :: {:ok, [term()]} | {:error, term()}
+  @spec migrate(module(), module(), keyword()) ::
+          {:ok, [term()]} | {:error, {non_neg_integer(), term()}}
   def migrate(resource, repo, opts \\ []) do
     dry_run = Keyword.get(opts, :dry_run, false)
     statements = diff(resource, repo)
@@ -240,7 +241,7 @@ defmodule AshScylla.DataLayer.SchemaMigration do
   @doc """
   Returns a list of DDL statements that would be executed without running them.
   """
-  @spec plan(module(), module()) :: {:ok, [String.t()]} | {:error, term()}
+  @spec plan(module(), module()) :: {:ok, [String.t()]}
   def plan(resource, repo) do
     statements = diff(resource, repo)
     {:ok, statements}
@@ -251,7 +252,8 @@ defmodule AshScylla.DataLayer.SchemaMigration do
 
   Returns a map with column definitions.
   """
-  @spec fetch_table_schema(module(), module()) :: {:ok, map()} | {:error, term()}
+  @spec fetch_table_schema(module(), module()) ::
+          {:ok, %{columns: [any()], keyspace: term(), table: String.t()}} | {:error, term()}
   def fetch_table_schema(resource, repo) do
     keyspace = migration_keyspace(resource, repo)
     table_name = SchemaUtils.get_table_name(resource)

@@ -32,9 +32,9 @@ jobs:
           path: |
             deps
             _build
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mix-
+            ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-
 
       - name: Install dependencies
         run: |
@@ -46,10 +46,12 @@ jobs:
         run: mix format --check-formatted
 
       - name: Run Credo
-        run: mix credo --strict
+        run: |
+          mix credo --strict
+          mix credo --strict -C tests
 
-      - name: Run tests (unit only)
-        run: mix test.unit
+      - name: Run tests (unit only, with coverage)
+        run: mix test.unit --cover
 
   integration:
     name: Integration tests (ScyllaDB)
@@ -92,9 +94,9 @@ jobs:
           path: |
             deps
             _build
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-mix-1.19-27-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mix-
+            ${{ runner.os }}-mix-1.19-27-
 
       - name: Install dependencies
         run: |
@@ -102,8 +104,13 @@ jobs:
           mix local.rebar --force
           mix deps.get
 
-      - name: Run tests (against ScyllaDB)
-        run: mix test.integration.required
+      - name: Run tests (against ScyllaDB, with combined coverage)
+        # The combined run is the 95% gate: the unit run alone cannot cover the
+        # database-only branches. ASH_SCYLLA_COVERAGE_THRESHOLD overrides the
+        # threshold configured in mix.exs.
+        env:
+          ASH_SCYLLA_COVERAGE_THRESHOLD: "95"
+        run: mix test.all --cover
 
   compile-warnings:
     name: Compile Warnings
@@ -129,9 +136,9 @@ jobs:
           path: |
             deps
             _build
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-mix-1.20-27-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mix-
+            ${{ runner.os }}-mix-1.20-27-
 
       - name: Install dependencies
         run: |
@@ -164,9 +171,9 @@ jobs:
           path: |
             deps
             _build
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-mix-1.19-27-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mix-
+            ${{ runner.os }}-mix-1.19-27-
 
       - name: Install dependencies
         run: |
@@ -178,42 +185,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/dialyxir
-          key: ${{ runner.os }}-plt-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-plt-27-1.19-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-plt-${{ matrix.otp }}-${{ matrix.elixir }}-
-
-      - name: Run Dialyzer
-        run: mix dialyzer
-
-  quality:
-    name: Quality Checks
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          elixir-version: "1.19"
-          otp-version: "27"
-
-      - name: Cache deps
-        uses: actions/cache@v4
-        with:
-          path: |
-            deps
-            _build
-          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-mix-
-
-      - name: Install dependencies
-        run: |
-          mix local.hex --force
-          mix local.rebar --force
-          mix deps.get
+            ${{ runner.os }}-plt-27-1.19-
 
       - name: Run Dialyzer
         run: mix dialyzer

@@ -9,10 +9,10 @@ defmodule AshScylla.Search do
 
   The search engine uses an **inverted index** approach:
 
-      Document → Analyzer → Tokenizer → Normalizer → Stemmer
-        → Stop Words → Indexer → search_post_terms table
+      Document → Analyzer → Tokenizer → Normalizer → Stop Words
+        → Stemmer → Indexer → search_post_terms / search_post_field_terms
 
-      Query → Analyzer → Planner → Boolean Engine → Ranking → Results
+      Query → Parser → Analyzer → Planner → Boolean Engine → Ranking → Results
 
   ## Quick Start
 
@@ -31,15 +31,18 @@ defmodule AshScylla.Search do
 
   ## Features
 
-    * Single-word and multi-word AND/OR search
-    * Exclusions via `NOT term` or `-term`
-    * Phrase queries (`"phoenix framework"`) matched as an unordered AND of
-      their words (the index does not store token positions)
+    * Single-word and multi-word AND/OR search with parenthesized grouping
+    * Exclusions via `NOT term` or `-term`, including negated phrases and groups
+    * Phrase queries (`"phoenix framework"`) matched adjacently and in order
+      within a field
+    * Prefix terms (`elix*`) with bounded vocabulary expansion
+    * Field-scoped terms and phrases (`title:elixir`, `title:"web framework"`)
+    * Field-weighted relevance (`:field_weights`)
     * Pagination with page metadata
-    * Relevance ranking (TF, TF-IDF, BM25)
+    * Relevance ranking (TF, TF-IDF, BM25) with phrase-adjacency contributions
     * Document updates and deletes
     * Sharded partitions with single-round-trip multi-partition lookups
-    * Unicode-aware tokenization
+    * Unicode-aware tokenization with diacritic folding and CJK bigrams
     * Porter stemming
     * Stop word filtering
   """
@@ -124,9 +127,13 @@ defmodule AshScylla.Search do
     * `word1 word2` — implicit AND
     * `a AND b` / `a OR b` / `a NOT b` — explicit operators (case-insensitive)
     * `-term` — exclusion, same as `NOT`
-    * `"multi words"` — phrase: matches documents containing all of the
-      phrase's analyzed words, in any order (the index does not store token
-      positions)
+    * `"multi words"` — phrase: the analyzed words must occur adjacently and
+      in order within a field
+    * `(a OR b) AND c` — parenthesized grouping; precedence is
+      `NOT` > `AND` > `OR`
+    * `NOT "phrase"`, `-(a OR b)` — negation of phrases and groups
+    * `prefix*` — matches every analyzed term starting with the prefix
+    * `field:term`, `field:"multi words"` — scoped to one indexed field
 
   A branch with no positive terms (e.g. `-foo` alone, or a query made only of
   stop words) fails with `{:error, :missing_positive_term}`; in an `OR`
@@ -135,6 +142,9 @@ defmodule AshScylla.Search do
   ## Ranking options
 
     * `:strategy` — `:tf` (default), `:tfidf`, or `:bm25`
+    * `:field_weights` — `%{field => weight}` multiplying each field's term
+      frequencies during scoring; fields without a weight use `1.0`, and a
+      weight of `0` removes that field's contribution
 
   For `:tfidf`/`:bm25`, corpus statistics improve scoring quality. Any
   statistic you omit is **derived from the matched result set** (document
@@ -159,6 +169,11 @@ defmodule AshScylla.Search do
       single-partition point query per shard, pages draining concurrently —
       better latency for hot terms). Both return identical results.
     * `:analyzer_opts` — options passed to the analyzer (e.g. `:stem`)
+    * `:fields` — the indexed field names; when given, scoping a query to
+      any other field fails with `{:error, {:unknown_field, name}}`
+    * `:prefix_expansion_limit` — maximum vocabulary terms a prefix may
+      expand to (default: `128`); exceeding it fails with
+      `{:error, {:prefix_expansion_limit, prefix, limit}}`
 
   ## Examples
 
@@ -186,6 +201,10 @@ defmodule AshScylla.Search do
     * `:missing_positive_term` — no searchable positive terms remain after
       analysis (e.g. only stop words or only exclusions)
     * `:invalid_num_shards` — `:num_shards` option is less than 1
+    * `{:unknown_field, name}` — a `field:` scope names a field outside the
+      caller-supplied `:fields`
+    * `{:prefix_expansion_limit, prefix, limit}` — a prefix term matches more
+      vocabulary terms than `:prefix_expansion_limit` allows
   """
   @spec search(module(), String.t(), String.t(), keyword()) :: search_result()
   def search(repo, keyspace, query, opts \\ []) when is_binary(query) do
@@ -195,9 +214,15 @@ defmodule AshScylla.Search do
     num_shards = Keyword.get(opts, :num_shards, 16)
     analyzer_opts = Keyword.get(opts, :analyzer_opts, [])
 
-    with {:ok, ast} <- Parser.parse(query),
-         {:ok, results} <-
-           Planner.plan(repo, keyspace, ast, num_shards: num_shards, analyzer_opts: analyzer_opts) do
+    planner_opts =
+      [
+        num_shards: num_shards,
+        analyzer_opts: analyzer_opts,
+        fetch_strategy: Keyword.get(opts, :fetch_strategy, :multi_partition)
+      ] ++ Keyword.take(opts, [:prefix_expansion_limit, :field_weights])
+
+    with {:ok, ast} <- Parser.parse(query, Keyword.take(opts, [:fields])),
+         {:ok, results} <- Planner.plan(repo, keyspace, ast, planner_opts) do
       post_scores = Map.to_list(results)
       stats = resolve_ranking_stats(repo, keyspace, results, opts)
 

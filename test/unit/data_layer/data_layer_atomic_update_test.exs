@@ -14,7 +14,7 @@ defmodule AshScylla.DataLayer.AtomicUpdateTest do
   # Resource with non-atomic constraints (simulating the real-world scenario)
   defmodule AtomicUpdateResource do
     use Ash.Resource,
-      domain: AshScylla.TestDomain,
+      domain: nil,
       data_layer: AshScylla.DataLayer
 
     import AshScylla.DataLayer.Dsl
@@ -38,11 +38,6 @@ defmodule AshScylla.DataLayer.AtomicUpdateTest do
     actions do
       defaults([:create, :read, :update, :destroy])
     end
-  end
-
-  defp uuid_bin(id) do
-    {:ok, bin} = AshScylla.DataLayer.Types.uuid_string_to_binary(id)
-    bin
   end
 
   defp flush_messages do
@@ -103,7 +98,7 @@ defmodule AshScylla.DataLayer.AtomicUpdateTest do
 
       assert {:ok, _} = DataLayer.update_query(query, changeset, AtomicUpdateResource, [])
 
-      assert_received {:ash_scylla_query, update_query, params, _opts}
+      assert_received {:ash_scylla_query, update_query, _params, _opts}
 
       # Verify the query has a SET clause with actual values
       assert update_query =~ "UPDATE"

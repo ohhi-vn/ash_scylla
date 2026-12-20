@@ -7,7 +7,6 @@ defmodule AshScylla.FilterValidationSecurityTest do
 
   use ExUnit.Case, async: true
 
-  alias AshScylla.DataLayer.Dsl
   alias AshScylla.DataLayer.FilterValidator
 
   # ---------------------------------------------------------------------------
